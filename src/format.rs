@@ -130,8 +130,15 @@ pub struct Sub {
     pub bbox: Bounds,
     pub ext: [(usize, usize); 3],
 }
-fn attributes(d: &[u8], p: &mut usize, subtype: u32, c: Config, kind: u32) -> Result<Option<f64>> {
+fn attributes(
+    d: &[u8],
+    p: &mut usize,
+    subtype: u32,
+    c: Config,
+    kind: u32,
+) -> Result<(Option<f64>, Option<u32>)> {
     let mut depth = None;
+    let mut info = None;
     if subtype & 128 != 0 {
         let flags = uint(d, *p, 1)?;
         *p += 1;
@@ -156,6 +163,9 @@ fn attributes(d: &[u8], p: &mut usize, subtype: u32, c: Config, kind: u32) -> Re
                 value |= (flags & (if size == 1 { 7 } else { 3 })) << (8 * size);
             }
             depth = Some(value as f64 / if units & 1 != 0 { 10.0 } else { 1.0 });
+        }
+        if kind == 0x10802 && flags == 0xa0 && size == 2 {
+            info = Some(uint(d, *p, size)?);
         }
         *p += size;
     }
@@ -190,7 +200,7 @@ fn attributes(d: &[u8], p: &mut usize, subtype: u32, c: Config, kind: u32) -> Re
         global >>= 2;
     }
     ensure!(*p <= d.len(), "Truncated object attributes");
-    Ok(depth)
+    Ok((depth, info))
 }
 pub fn decode(
     d: &[u8],
@@ -317,10 +327,12 @@ pub fn decode(
         label = uint(d, *p, 3)?;
         *p += 3;
     }
+    let mut marine_info = None;
     if extended {
-        let value = attributes(d, p, subtype, c, typ)?;
+        let (value, info) = attributes(d, p, subtype, c, typ)?;
         if point {
             depth = value;
+            marine_info = if label & 0x3fffff == 0 { info } else { None };
         }
     }
     let mut bbox = [
@@ -345,8 +357,10 @@ pub fn decode(
         label: String::new(),
         bbox,
         tile: String::new(),
-        label_ref: label & 0x3fffff,
-        label_mode: if point && label & 0x400000 != 0 {
+        label_ref: marine_info.unwrap_or(label & 0x3fffff),
+        label_mode: if marine_info.is_some() {
+            "marine_info"
+        } else if point && label & 0x400000 != 0 {
             "poi"
         } else if !point && label & 0x800000 != 0 {
             "net"

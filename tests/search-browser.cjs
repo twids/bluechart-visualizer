@@ -8,8 +8,10 @@ const path=require('node:path');
 const {chromium}=require('playwright');
 const assets=path.resolve(__dirname,'../web');
 const searches=[];
+const imageRequests=[];
 const metadata={coverage_bbox:[10,50,30,70],coverage_bounds:[10,50,30,70],initial_bbox:[17,58,18,59],limitations:[],warnings:[]};
-const results=[{chart_id:'base',chart_title:'Synthetic chart',label:'Östergård',kind:'point',type:0x10500,coordinates:[24,64],bounds:[24,64,24,64]},
+const photos=[{tile:'V0000001',image:1,label:'Östergård',coordinates:[24,64],perspective:false},{tile:'V0000001',image:2,label:'Östergård',coordinates:[24,64],perspective:true}];
+const results=[{chart_id:'base',chart_title:'Synthetic chart',label:'Östergård',kind:'point',type:0x10500,coordinates:[24,64],bounds:[24,64,24,64],photos},
  {chart_id:'base',chart_title:'Synthetic chart',label:'Östergården',kind:'point',type:0x10500,coordinates:[23,63],bounds:[23,63,23,63]}];
 const server=http.createServer((req,res)=>{
  const url=new URL(req.url,'http://localhost');
@@ -25,7 +27,10 @@ const server=http.createServer((req,res)=>{
   if(q==='missing')return json({results:[],warnings:['Search index unavailable. Run bluechart build-search.']});
   return json({results,warnings:url.searchParams.get('chart')==='auto'?['Index unavailable for second chart.']:[]});
  }
- const file={'/':'index.html','/app.js':'app.js','/features.js':'features.js','/view.js':'view.js','/style.css':'style.css'}[url.pathname];
+ if(url.pathname==='/api/photos')return json({chart_id:'base',photos:[],in_view:0,total:0});
+ if(url.pathname==='/api/photo'){imageRequests.push({chart:url.searchParams.get('chart'),image:url.searchParams.get('image')});res.writeHead(200,{'Content-Type':'image/png'});return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/nCEAAAAASUVORK5CYII=','base64'))}
+ if(url.pathname==='/api/terrain')return json({available:0});
+ const file={'/':'index.html','/app.js':'app.js','/features.js':'features.js','/view.js':'view.js','/photos.js':'photos.js','/terrain.js':'terrain.js','/routing.js':'routing.js','/style.css':'style.css'}[url.pathname];
  if(!file){res.writeHead(404);return res.end()}
  res.writeHead(200,{'Content-Type':file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html'});res.end(fs.readFileSync(path.join(assets,file)));
 });
@@ -40,9 +45,12 @@ const server=http.createServer((req,res)=>{
   await page.goto(base);const input=page.getByRole('combobox',{name:'Find a place'});
   await input.waitFor({state:'visible'});await page.waitForFunction(()=>!document.getElementById('place-query').disabled);
   await page.locator('#view-3d').click();await page.waitForFunction(()=>document.getElementById('map-loading').hidden);
-  await input.fill('o');await page.waitForTimeout(350);assert.equal(searches.length,0);
+  await input.fill('o');await page.waitForFunction(()=>document.getElementById('search-status').textContent.includes('results'));assert.equal(searches.at(-1).q,'o');
+  searches.length=0;
   await input.fill('os');await input.fill('oste');
   await page.getByRole('option',{name:/Östergård Synthetic/}).waitFor();
+  assert.match(await page.locator('#search-results .photo-badge').innerText(),/2 aerial photos · overhead & perspective/);
+  assert.equal(await page.locator('#search-results li').last().locator('.photo-badge').count(),0);
   assert.deepEqual(searches,[{q:'oste',chart:'auto'}]);
   await input.press('ArrowDown');assert.equal(await input.getAttribute('aria-activedescendant'),await page.locator('#search-results').getByRole('option').first().getAttribute('id'));
   const featureRequest=page.waitForRequest(r=>r.url().includes('/api/features')&&new URL(r.url()).searchParams.get('bbox').startsWith('23.'));
@@ -78,7 +86,14 @@ const server=http.createServer((req,res)=>{
   assert.equal(await page.locator('#chart-settings').isVisible(),false);
   await page.locator('#full-search-results button').last().click();
   assert.equal(await page.locator('#search-marker').innerText(),'Östergården');
-  assert.equal(await page.locator('#full-search-results button').count(),2);
+  assert.equal(await page.locator('#full-search-results button').count(),3);
+  await page.getByRole('button',{name:'View aerial photos of Östergård',exact:true}).click();
+  await page.waitForFunction(()=>document.getElementById('photo-image').naturalWidth>0&&!document.getElementById('photo-image').hidden);
+  assert.match(await page.locator('#photo-caption').innerText(),/Overhead.*1 of 2/);
+  await page.locator('#photo-next').click();await page.waitForFunction(()=>document.getElementById('photo-caption').textContent.includes('Perspective'));
+  assert(imageRequests.every(r=>r.chart==='base'),'search photos use their source chart, regardless of selected map');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByRole('button',{name:'View aerial photos of Östergård',exact:true}).evaluate(el=>el===document.activeElement),true);
   await page.getByRole('button',{name:'Back to chart settings'}).click();
   assert.equal(await page.locator('#chart-settings').isVisible(),true);
   await input.fill('none');await input.press('Enter');

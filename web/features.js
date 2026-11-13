@@ -90,6 +90,52 @@ const ChartFeatures = (() => {
    return best;
   }
  }
- return {describe,layer,lineStyle,backgrounds,HitIndex};
+ // Speed text on a restricted-area polygon or on an exactly shared edge.
+ // A point label alone cannot establish the extent of a restriction.
+ function speedPoint(f){
+  return f.kind==='point' && f.type===0x10802 && typeof f.label==='string' && /^\s*maximum\s+speed\s*,\s*\d+(?:[.,]\d+)?\s*(?:kn|knop|knots?)\b/i.test(f.label);
+ }
+ function speedAreas(features){
+  const speedText=s=>typeof s==='string'&&/^\s*fartbegr/i.test(s)&&/\d\s*(?:kn|knop)\b/i.test(s);
+  const stockSpeedText=s=>typeof s==='string'&&/^\s*(?:max(?:imum)?\s+)?\d+(?:[.,]\d+)?\s*(?:knop|kn)\b/i.test(s);
+  const key=(a,b)=>{const x=a.join(','),y=b.join(',');return x<y?`${x}|${y}`:`${y}|${x}`};
+  const edges=new Map();
+  for(const f of features){
+   if(f.kind!=='line'||f.type!==0x10507||!speedText(f.label))continue;
+   for(let i=1;i<f.coords.length;i++){const k=key(f.coords[i-1],f.coords[i]);if(!edges.has(k))edges.set(k,new Set());edges.get(k).add(f.label)}
+  }
+  const result=[];
+  for(const f of features){
+   if(f.kind!=='polygon'||f.coords.length<3)continue;
+   if(f.type===0x1050e&&stockSpeedText(f.label)){result.push({...f,speedArea:true});continue}
+   if(f.type!==0x10507)continue;
+   const labels=new Map(),add=label=>labels.set(label.toLocaleLowerCase(),label);
+   if(speedText(f.label))add(f.label);
+   for(let i=0;i<f.coords.length;i++)for(const label of edges.get(key(f.coords[i],f.coords[(i+1)%f.coords.length]))||[])add(label);
+   if(labels.size===1)result.push({...f,label:[...labels.values()][0],speedArea:true});
+  }
+  return result;
+ }
+ // Hypothesis only: an unlabelled area containing a simple speed text might
+ // describe the same restriction. Other rules may use the same area type.
+ function experimentalSpeedAreas(features){
+  const points=features.filter(f=>f.kind==='point'&&f.type===0x10500&&f.coords?.length&&typeof f.label==='string')
+   .map(f=>({f,match:f.label.match(/^\s*(?:max(?:imum)?\s+)?(\d+(?:[.,]\d+)?)\s*(?:knop|kn)\b(.*)$/i)}))
+   .filter(p=>p.match);
+  const inside=(p,ring)=>{let hit=false;for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+   const a=ring[i],b=ring[j];if((a[1]>p[1])!==(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0])hit=!hit;
+  }return hit};
+  const result=[];
+  for(const f of features){
+   if(f.kind!=='polygon'||f.type!==0x1050e||f.label?.trim()||f.coords.length<3)continue;
+   const matches=points.filter(p=>p.f.tile===f.tile&&inside(p.f.coords[0],f.coords));
+   if(!matches.length||matches.some(p=>p.match[2].trim()))continue;
+   const speeds=new Set(matches.map(p=>Number(p.match[1].replace(',','.'))));
+   if(speeds.size!==1)continue;
+   result.push({...f,label:`${[...speeds][0]} kn`,experimentalSpeedArea:true});
+  }
+  return result;
+ }
+ return {describe,layer,lineStyle,backgrounds,HitIndex,speedPoint,speedAreas,experimentalSpeedAreas};
 })();
 if(typeof module!=='undefined')module.exports=ChartFeatures;

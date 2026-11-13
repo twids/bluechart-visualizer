@@ -3,8 +3,12 @@ mod catalog;
 mod chart;
 mod format;
 mod img;
+mod jls;
+mod marine_text;
+mod media;
 mod overview;
 mod search;
+mod terrain;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -93,6 +97,9 @@ struct Query {
     client: Option<String>,
     generation: Option<String>,
     overlays: Option<String>,
+    tile: Option<String>,
+    image: Option<String>,
+    thumbnail: Option<String>,
 }
 fn parse_bbox(s: &str) -> Result<Bounds> {
     let v = s
@@ -215,6 +222,9 @@ async fn handle(
                 gzip,
             )
         }
+        "/photos.js" => {
+            return response(StatusCode::OK, include_bytes!("../web/photos.js").to_vec(), "text/javascript; charset=utf-8", gzip)
+        }
         "/style.css" => {
             return response(
                 StatusCode::OK,
@@ -222,6 +232,12 @@ async fn handle(
                 "text/css; charset=utf-8",
                 gzip,
             )
+        }
+        "/terrain.js" => {
+            return response(StatusCode::OK, include_bytes!("../web/terrain.js").to_vec(), "text/javascript; charset=utf-8", gzip)
+        }
+        "/routing.js" => {
+            return response(StatusCode::OK, include_bytes!("../web/routing.js").to_vec(), "text/javascript; charset=utf-8", gzip)
         }
         "/api/build-status" => {
             return response(StatusCode::OK, json!({"search": app.search_building.load(Ordering::Relaxed), "overview": app.overview_building.load(Ordering::Relaxed)}).to_string().into_bytes(), "application/json; charset=utf-8", false)
@@ -234,7 +250,7 @@ async fn handle(
                 gzip,
             )
         }
-        "/api/metadata" | "/api/features" | "/api/search" => {}
+        "/api/metadata" | "/api/features" | "/api/search" | "/api/photos" | "/api/photo" | "/api/terrain" => {}
         _ => return error(StatusCode::NOT_FOUND, "Not found"),
     }
     // Decode query values without accepting arbitrary paths or URLs.
@@ -278,6 +294,79 @@ async fn handle(
                 gzip,
             ),
             Err(e) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+    }
+    if uri.path() == "/api/photos" || uri.path() == "/api/photo" || uri.path() == "/api/terrain" {
+        let terrain = uri.path() == "/api/terrain";
+        let listing = uri.path() != "/api/photo";
+        let validated = (|| -> Result<_> {
+            let bbox = if listing {
+                Some(parse_bbox(q.bbox.as_deref().context("Missing bbox")?)?)
+            } else {
+                None
+            };
+            if !listing {
+                ensure!(
+                    q.chart.as_deref().is_some_and(|c| c != "auto"),
+                    "An explicit chart is required"
+                );
+            }
+            let index = app.catalog.select(q.chart.as_deref(), bbox)?;
+            ensure!(
+                app.catalog.entries[index].policy.role == "base",
+                "Photos require a base chart"
+            );
+            let image = if listing {
+                0
+            } else {
+                q.image
+                    .as_deref()
+                    .context("Missing image")?
+                    .parse::<usize>()?
+            };
+            let tile = q.tile.unwrap_or_default();
+            ensure!(tile.len() <= 8 && tile.is_ascii(), "Invalid photo source");
+            Ok((
+                index,
+                bbox,
+                image,
+                tile,
+                flag(q.thumbnail.as_deref(), false)?,
+            ))
+        })();
+        let (index, bbox, image, tile, thumbnail) = match validated {
+            Ok(v) => v,
+            Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let permit = match app.slots.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Server shutting down"),
+        };
+        let catalog = app.catalog.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let _permit = permit;
+            let chart = catalog.entries[index].chart.as_ref().context("Chart unavailable")?;
+            if terrain { return Ok(serde_json::to_vec(&terrain::Terrain::get(chart)?.grid(chart, bbox.unwrap())?)?); }
+            let media = media::Media::get(chart)?;
+            if let Some(b) = bbox {
+                let found: Vec<_> = media.photos.iter().filter(|p| contains(b, [p.coordinates[0], p.coordinates[1], p.coordinates[0], p.coordinates[1]])).collect();
+                let total = found.len();
+                Ok(serde_json::to_vec(&json!({"chart_id":chart.id,"photos":found.into_iter().take(250).collect::<Vec<_>>(),"in_view":total,"total":media.photos.len(),"truncated":total>250}))?)
+            } else { media.image(chart, &tile, image, thumbnail) }
+        }).await;
+        return match result {
+            Ok(Ok(bytes)) => response(
+                StatusCode::OK,
+                bytes,
+                if listing {
+                    "application/json; charset=utf-8"
+                } else {
+                    "image/jpeg"
+                },
+                listing && gzip,
+            ),
+            Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Photo worker failed"),
         };
     }
     let validated = (|| -> Result<_> {

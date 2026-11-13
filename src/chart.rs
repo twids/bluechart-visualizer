@@ -96,6 +96,8 @@ pub struct Chart {
     index: Mutex<LruCache<String, Arc<Vec<Sub>>>>,
     overview: Mutex<Option<std::path::PathBuf>>,
     pub overview_destination: Option<std::path::PathBuf>,
+    pub media: Mutex<Option<Arc<crate::media::Media>>>,
+    pub terrain: Mutex<Option<Arc<crate::terrain::Terrain>>>,
 }
 impl Chart {
     pub fn open(
@@ -172,6 +174,8 @@ impl Chart {
             index: Mutex::new(LruCache::new(NonZeroUsize::new(4).unwrap())),
             overview: Mutex::new(valid_overview),
             overview_destination: overview.map(Path::to_path_buf),
+            media: Mutex::new(None),
+            terrain: Mutex::new(None),
         })
     }
     pub fn publish_overview(&self, path: &Path) {
@@ -344,7 +348,7 @@ impl Chart {
         self.index.lock().unwrap().put(t.id.clone(), subs.clone());
         Ok(subs)
     }
-    fn label(
+    pub(crate) fn label(
         &self,
         t: &Tile,
         mut reference: u32,
@@ -353,6 +357,11 @@ impl Chart {
     ) -> Result<String> {
         if reference == 0 || mode == "net" {
             return Ok(String::new());
+        }
+        if mode == "marine_info" {
+            return self
+                .marine_information(t, reference)
+                .or_else(|_| Ok(String::new()));
         }
         let key = (t.id.clone(), reference, mode.to_string());
         if let Some(s) = cache.labels.get(&key) {
@@ -456,6 +465,54 @@ impl Chart {
         }
         cache.labels.insert(key, text.clone());
         Ok(text)
+    }
+    fn marine_information(&self, t: &Tile, reference: u32) -> Result<String> {
+        let lbl = t.lbl.as_ref().context("Missing LBL")?;
+        let h = self.img.header(lbl, 0x19a)?;
+        ensure!(
+            h.len() >= 0xe6 && t.rh.len() >= 0x7d,
+            "Missing information descriptors"
+        );
+        let base = uint(&h, 0xde, 4)? as usize;
+        let size = uint(&h, 0xe2, 4)? as usize;
+        let pos = reference as usize;
+        ensure!(
+            pos < size && base.checked_add(size).is_some_and(|end| end <= lbl.size),
+            "Invalid information reference"
+        );
+        let record = self.img.part(lbl, base + pos, (size - pos).min(1024))?;
+        let dict_base = uint(&t.rh, 0x71, 4)? as usize;
+        let dict_size = uint(&t.rh, 0x75, 4)? as usize;
+        ensure!(
+            dict_size > 0
+                && dict_size <= 65536
+                && dict_base
+                    .checked_add(dict_size)
+                    .is_some_and(|end| end <= t.rgn.size),
+            "Invalid text dictionary"
+        );
+        let dict = self.img.part(&t.rgn, dict_base, dict_size)?;
+        let mut at = 0;
+        let len = var(&dict, &mut at)? as usize;
+        ensure!(
+            at.checked_add(len).is_some_and(|end| end <= dict.len()),
+            "Invalid text dictionary record"
+        );
+        let bytes = crate::marine_text::record_text(&dict[at..at + len], &record)?;
+        let codepage = if h.len() >= 0xac {
+            uint(&h, 0xaa, 2)?
+        } else {
+            1252
+        };
+        let encoding = if codepage == 65001 {
+            encoding_rs::UTF_8
+        } else {
+            encoding_rs::Encoding::for_label(
+                format!("windows-{}", if codepage == 0 { 1252 } else { codepage }).as_bytes(),
+            )
+            .unwrap_or(encoding_rs::WINDOWS_1252)
+        };
+        Ok(encoding.decode(&bytes).0.trim().to_string())
     }
     pub fn decode_sub(
         &self,
@@ -676,6 +733,6 @@ impl Chart {
         )
     }
     pub fn metadata(&self) -> Value {
-        json!({"chart_id":self.id,"title":self.img.title,"file_size":self.img.size,"block_size":self.img.block_size,"parts":self.img.parts.len(),"tiles":self.tiles.iter().map(|t|json!({"id":t.id,"bbox":t.bbox,"levels":t.levels,"subdivisions":t.levels.iter().map(|l|l.count).sum::<usize>()})).collect::<Vec<_>>(),"warnings":self.warnings,"initial_bbox":self.tiles[0].bbox,"coverage_bbox":self.coverage,"coverage_bounds":self.coverage,"overview_available":self.overview.lock().unwrap().is_some(),"limitations":["Technical prototype; not for navigation.","3D perspective shows the chart plane without terrain or seabed elevations.","Simplified symbols; light sectors, NET labels, satellite imagery and routing are not displayed."]})
+        json!({"chart_id":self.id,"title":self.img.title,"file_size":self.img.size,"block_size":self.img.block_size,"parts":self.img.parts.len(),"tiles":self.tiles.iter().map(|t|json!({"id":t.id,"bbox":t.bbox,"levels":t.levels,"subdivisions":t.levels.iter().map(|l|l.count).sum::<usize>()})).collect::<Vec<_>>(),"warnings":self.warnings,"initial_bbox":self.tiles[0].bbox,"coverage_bbox":self.coverage,"coverage_bounds":self.coverage,"overview_available":self.overview.lock().unwrap().is_some(),"limitations":["Technical prototype; not for navigation.","3D terrain and seabed use embedded DEM heights where available; the height scale is adjustable.","Simplified symbols; light sectors, NET labels and satellite map overlays are not displayed.","Experimental routes do not verify depths, bridge clearance or all hazards."]})
     }
 }

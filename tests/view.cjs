@@ -3,8 +3,11 @@
 const assert=require('node:assert/strict');
 const {Camera}=require('../web/view.js');
 const close=(a,b)=>assert(Math.hypot(a[0]-b[0],a[1]-b[1])<1e-7,`${a} != ${b}`);
-for(const [width,height] of [[1200,800],[250,700],[1600,300],[120,20]])for(const pitch of [0,15,45,60]){
- const c=new Camera({width,height,center:[18,74],scale:1000,pitch});
+const elevated=new Camera({width:1000,height:800,center:[0,0],scale:1000,pitch:60,yaw:.4});
+assert(elevated.screen([0,0,.01])[1]<elevated.screen([0,0,0])[1],'positive DEM height rises above the chart plane');
+assert(elevated.screen([0,0,-.01])[1]>elevated.screen([0,0,0])[1],'negative DEM depth lies below the chart plane');
+for(const [width,height] of [[1200,800],[250,700],[1600,300],[120,20]])for(const pitch of [0,15,45,60])for(const yaw of [0,0.7,Math.PI]){
+ const c=new Camera({width,height,center:[18,74],scale:1000,pitch,yaw});
  for(const p of [[0,0],[width,0],[width,height],[0,height],[width*.2,height*.7]])close(c.screen(c.ground(...p)),p);
  const bounds=c.bounds();
  for(const p of [[0,0],[width,0],[width,height],[0,height]]){
@@ -21,6 +24,6 @@ for(const [width,height] of [[1200,800],[250,700],[1600,300],[120,20]])for(const
  const clip=c.bounds(Math.min(12,height*.1)),outsideX=clip[2]+(clip[2]-clip[0]),outsideY=clip[1]-(clip[3]-clip[1]);
  const separated=c.paths([c.center,[outsideX,c.center[1]],[outsideX,outsideY],c.center]);
  assert.equal(separated.length,2);
- if(pitch===0)close(c.screen([18.1,74.1]),[width/2+100,height/2-100]);
+ if(pitch===0&&yaw===0)close(c.screen([18.1,74.1]),[width/2+100,height/2-100]);
 }
 console.log('Perspective camera checks passed: inversion, portrait/landscape, bounds, camera-plane clipping and disconnected lines');

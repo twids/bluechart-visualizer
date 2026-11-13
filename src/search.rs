@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{catalog::Catalog, chart::Chart, format::Feature, img::ReadCache};
+use crate::{
+    catalog::Catalog,
+    chart::Chart,
+    format::Feature,
+    img::ReadCache,
+    media::{Media, Photo},
+};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
@@ -7,7 +13,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const LIMIT: usize = 20;
 
 pub fn normalize(text: &str) -> String {
@@ -27,7 +33,11 @@ fn schema(db: &Connection, revision: &str) -> Result<()> {
         "CREATE TABLE metadata(version INTEGER, revision TEXT);
         CREATE TABLE places(label TEXT NOT NULL, normalized TEXT NOT NULL, kind TEXT NOT NULL,
             type INTEGER NOT NULL, lon REAL NOT NULL, lat REAL NOT NULL, bounds TEXT NOT NULL,
-            x INTEGER NOT NULL, y INTEGER NOT NULL, UNIQUE(normalized,x,y));",
+            x INTEGER NOT NULL, y INTEGER NOT NULL, UNIQUE(normalized,x,y));
+        CREATE VIRTUAL TABLE places_fts USING fts5(normalized, content='places', content_rowid='rowid', tokenize='trigram');
+        CREATE TRIGGER places_ai AFTER INSERT ON places BEGIN
+            INSERT INTO places_fts(rowid, normalized) VALUES (new.rowid, new.normalized);
+        END;",
     )?;
     db.execute(
         "INSERT INTO metadata VALUES (?,?)",
@@ -80,6 +90,7 @@ fn current(file: &Path, revision: &str) -> Result<()> {
     let integrity: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "Invalid search index");
     db.prepare("SELECT label,normalized,kind,type,lon,lat,bounds FROM places LIMIT 0")?;
+    db.prepare("SELECT rowid FROM places_fts WHERE places_fts MATCH ? LIMIT 0")?;
     Ok(())
 }
 
@@ -204,6 +215,8 @@ struct Place {
     typ: u32,
     coordinates: [f64; 2],
     bounds: [f64; 4],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    photos: Vec<Photo>,
     #[serde(skip)]
     normalized: String,
     #[serde(skip)]
@@ -217,6 +230,10 @@ fn query_index(
     title: &str,
     query: &str,
 ) -> Result<Vec<Place>> {
+    let preferred_lower = query.to_lowercase();
+    let preferred_upper = query.to_uppercase();
+    let normalized_query = normalize(query);
+    let query = normalized_query.as_str();
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-2048;")?;
     let (version, stored): (i64, String) =
@@ -224,15 +241,42 @@ fn query_index(
             Ok((r.get(0)?, r.get(1)?))
         })?;
     ensure!(
-        version == VERSION && stored == revision,
+        (version == VERSION || version == 2) && stored == revision,
         "Stale search index"
     );
-    // instr/substr treat SQL wildcard characters as literal text.
-    let mut stmt = db.prepare("SELECT label,normalized,kind,type,lon,lat,bounds,
-        CASE WHEN normalized=?1 THEN 0 WHEN substr(normalized,1,length(?1))=?1 THEN 1 ELSE 2 END AS rank
-        FROM places WHERE instr(normalized,?1)>0
-        ORDER BY rank,normalized,label,lon,lat,kind,type LIMIT 20")?;
-    let rows = stmt.query_map([query], |r| {
+    // Keep the previous index searchable while the background worker rebuilds it.
+    // MATCH narrows candidates; instr preserves literal substring semantics even
+    // for punctuation and SQLite tokenizer case-folding. Short names use the
+    // existing B-tree equality index instead.
+    let short = query.chars().count() < 3;
+    let filter = if short {
+        "normalized=?1"
+    } else if version == 2 {
+        "instr(normalized,?1)>0"
+    } else {
+        "rowid IN (SELECT rowid FROM places_fts WHERE places_fts MATCH ?2) AND instr(normalized,?1)>0"
+    };
+    let rank = if short {
+        "CASE WHEN label=?2 COLLATE NOCASE OR label=?3 COLLATE NOCASE THEN 0 ELSE 1 END"
+    } else {
+        "CASE WHEN normalized=?1 THEN 0 WHEN substr(normalized,1,length(?1))=?1 THEN 1 ELSE 2 END"
+    };
+    let sql = format!(
+        "SELECT label,normalized,kind,type,lon,lat,bounds,
+        {rank} AS rank
+        FROM places WHERE {filter}
+        ORDER BY rank,normalized,label,lon,lat,kind,type LIMIT 20"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+    let values: Vec<&dyn rusqlite::ToSql> = if short {
+        vec![&query, &preferred_lower, &preferred_upper]
+    } else if version == 2 {
+        vec![&query]
+    } else {
+        vec![&query, &phrase]
+    };
+    let rows = stmt.query_map(values.as_slice(), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -256,6 +300,7 @@ fn query_index(
             typ,
             coordinates: [lon, lat],
             bounds: serde_json::from_str(&bounds)?,
+            photos: Vec::new(),
             rank,
         });
     }
@@ -265,15 +310,15 @@ fn query_index(
 pub fn validate(query: Option<&str>) -> Result<String> {
     let query = query.context("Missing q")?.trim();
     ensure!(
-        (2..=100).contains(&query.chars().count()) && !query.chars().any(char::is_control),
-        "Search requires 2–100 characters"
+        (1..=100).contains(&query.chars().count()) && !query.chars().any(char::is_control),
+        "Search requires 1–100 characters"
     );
     let normalized = normalize(query);
     ensure!(
-        normalized.chars().count() >= 2,
-        "Search requires at least two searchable characters"
+        !normalized.is_empty(),
+        "Search requires at least one searchable character"
     );
-    Ok(normalized)
+    Ok(query.to_owned())
 }
 
 pub fn scope(catalog: &Catalog, requested: Option<&str>) -> Result<Vec<usize>> {
@@ -297,15 +342,82 @@ pub fn scope(catalog: &Catalog, requested: Option<&str>) -> Result<Vec<usize>> {
     }
 }
 
+// Photo points are in separate chart tiles, outside the place-index geometry.
+// Merge their names lazily so existing indexes remain usable and photo-only places
+// are searchable too. Match both name and location to avoid unrelated namesakes.
+fn merge_photos(places: &mut Vec<Place>, photos: &[Photo], id: &str, title: &str, query: &str) {
+    let original = query.to_lowercase();
+    let normalized_query = normalize(query);
+    let query = normalized_query.as_str();
+    for photo in photos {
+        let normalized = normalize(&photo.label);
+        if if query.chars().count() < 3 {
+            normalized != query
+        } else {
+            !normalized.contains(query)
+        } {
+            continue;
+        }
+        let matching = places.iter().position(|p| {
+            p.normalized == normalized
+                && (p.coordinates[0] - photo.coordinates[0])
+                    .hypot(p.coordinates[1] - photo.coordinates[1])
+                    < 0.01
+        });
+        let index = matching.unwrap_or_else(|| {
+            let [lon, lat] = photo.coordinates;
+            places.push(Place {
+                chart_id: id.into(),
+                chart_title: title.into(),
+                label: photo.label.clone(),
+                kind: "point".into(),
+                typ: 0x1070d,
+                coordinates: photo.coordinates,
+                bounds: [lon, lat, lon, lat],
+                photos: Vec::new(),
+                rank: if query.chars().count() < 3 {
+                    u8::from(photo.label.to_lowercase() != original)
+                } else if normalized == query {
+                    0
+                } else if normalized.starts_with(query) {
+                    1
+                } else {
+                    2
+                },
+                normalized,
+            });
+            places.len() - 1
+        });
+        places[index].photos.push(photo.clone());
+    }
+}
+
 pub fn search(catalog: &Catalog, root: &Path, indices: &[usize], query: &str) -> Value {
     let mut results = Vec::new();
     let mut warnings = Vec::new();
     for &i in indices {
         let c = catalog.entries[i].chart.as_ref().unwrap();
-        match query_index(&path(root,&c.id), &c.revision, &c.id, &c.img.title, query) {
-            Ok(places)=>results.extend(places),
-            Err(_)=>warnings.push(format!("Search index unavailable or stale for {}. Indexes build automatically at startup; if still unavailable, check the server logs.", c.img.title)),
+        let mut places = match query_index(
+            &path(root, &c.id),
+            &c.revision,
+            &c.id,
+            &c.img.title,
+            query,
+        ) {
+            Ok(places) => places,
+            Err(_) => {
+                warnings.push(format!("Search index unavailable or stale for {}. Indexes build automatically at startup; if still unavailable, check the server logs.", c.img.title));
+                Vec::new()
+            }
+        };
+        match Media::get(c) {
+            Ok(media) => merge_photos(&mut places, &media.photos, &c.id, &c.img.title, query),
+            Err(_) => warnings.push(format!(
+                "Photograph search unavailable for {}.",
+                c.img.title
+            )),
         }
+        results.extend(places);
     }
     results.sort_by(|a, b| {
         a.rank
@@ -323,6 +435,55 @@ pub fn search(catalog: &Catalog, root: &Path, indices: &[usize], query: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn photo_places_merge_by_name_and_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        schema(&db, "rev").unwrap();
+        insert(&db, &feature("Östergård", 18.)).unwrap();
+        let mut places = query_index(&file, "rev", "id", "chart", "ost").unwrap();
+        let photo = |label: &str, lon, image, perspective| Photo {
+            tile: "V0000001".into(),
+            image,
+            label: label.into(),
+            coordinates: [lon, 59.],
+            perspective,
+        };
+        merge_photos(
+            &mut places,
+            &[
+                photo("Östergård", 18.001, 1, false),
+                photo("Östergård", 18.002, 2, true),
+                photo("Östergård", 20., 3, false),
+                photo("Österhamn", 19., 4, false),
+                photo("Other harbour", 18., 5, false),
+            ],
+            "id",
+            "chart",
+            "ost",
+        );
+        assert_eq!(places.len(), 3);
+        assert_eq!(places[0].photos.len(), 2);
+        assert_eq!(places[0].typ, 0x10500);
+        assert!(places[0].photos[1].perspective);
+        assert_eq!(places[1].coordinates, [20., 59.]);
+        assert_eq!(places[2].label, "Österhamn");
+        assert_eq!(places[2].typ, 0x1070d);
+        let mut without_index = Vec::new();
+        merge_photos(
+            &mut without_index,
+            &[photo("100%_harbour", 18., 6, false)],
+            "id",
+            "chart",
+            "100%_",
+        );
+        assert_eq!(without_index.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&without_index).unwrap()[0]["photos"][0]["image"],
+            6
+        );
+    }
     fn feature(label: &str, lon: f64) -> Feature {
         Feature {
             kind: "point".into(),
@@ -370,19 +531,23 @@ mod tests {
         )
         .is_err());
         assert!(!dir.path().join("missing").exists());
+        db.execute("UPDATE metadata SET version=2", []).unwrap();
+        assert_eq!(
+            query_index(&file, "rev", "id", "chart", "gard")
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(query_index(&file, "rev", "id", "chart", "os")
+            .unwrap()
+            .is_empty());
         db.execute("UPDATE metadata SET version=999", []).unwrap();
         assert!(query_index(&file, "rev", "id", "chart", "ostergard").is_err());
     }
     #[test]
     fn literal_queries_limits_and_unicode() {
         assert_eq!(normalize("ÅÄÖ åäö é A\u{030a}"), "aao aao e a");
-        for q in [
-            None,
-            Some("a"),
-            Some(" \t "),
-            Some("a\nxx"),
-            Some("\u{0301}\u{0308}"),
-        ] {
+        for q in [None, Some(" \t "), Some("a\nxx"), Some("\u{0301}\u{0308}")] {
             assert!(validate(q).is_err());
         }
         assert!(validate(Some(&"a".repeat(101))).is_err());
@@ -399,7 +564,7 @@ mod tests {
         assert_eq!(rows[0].label, "Island 00");
         assert_eq!(rows[19].label, "Island 19");
         assert_eq!(
-            query_index(&file, "rev", "id", "chart", "%_")
+            query_index(&file, "rev", "id", "chart", "100%_")
                 .unwrap()
                 .len(),
             1
@@ -407,5 +572,48 @@ mod tests {
         assert!(query_index(&file, "rev", "id", "chart", "' OR 1=1 --")
             .unwrap()
             .is_empty());
+        for (name, lon) in [("Ö", 1.), ("Ön", 2.), ("Öland", 3.), ("A\"bc", 4.)] {
+            insert(&db, &feature(name, lon)).unwrap();
+        }
+        assert_eq!(
+            query_index(&file, "rev", "id", "chart", "o").unwrap()[0].label,
+            "Ö"
+        );
+        assert_eq!(
+            query_index(&file, "rev", "id", "chart", "on").unwrap()[0].label,
+            "Ön"
+        );
+        assert_eq!(
+            query_index(&file, "rev", "id", "chart", "o").unwrap().len(),
+            1
+        );
+        assert!(query_index(&file, "rev", "id", "chart", "%_")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            query_index(&file, "rev", "id", "chart", "a\"b").unwrap()[0].label,
+            "A\"bc"
+        );
+    }
+
+    #[test]
+    fn short_names_prefer_the_written_accent_before_the_result_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        schema(&db, "rev").unwrap();
+        for i in 0..30 {
+            insert(&db, &feature("O", i as f64)).unwrap();
+        }
+        insert(&db, &feature("Ö", 40.)).unwrap();
+        for query in ["Ö", "ö"] {
+            let results = query_index(&file, "rev", "id", "chart", query).unwrap();
+            assert_eq!(results[0].label, "Ö");
+            assert_eq!(results.len(), 20);
+        }
+        assert_eq!(
+            query_index(&file, "rev", "id", "chart", "O").unwrap()[0].label,
+            "O"
+        );
     }
 }

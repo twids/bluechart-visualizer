@@ -12,9 +12,9 @@ The Rust coordinate bitstream and point/polygon decoding are adapted from:
 - GPXSee, Copyright (C) Martin Tůma and contributors, GPL-3.0.
   https://github.com/tumic0/GPXSee/tree/master/src/map/IMG
   Reference files: trefile.cpp, rgnfile.cpp, subfile_img.cpp, vectortile_img.cpp,
-  deltastream.cpp and style_img.cpp. Used for flag-dependent TRE7 fields,
+  deltastream.cpp, huffmantable.cpp, huffmanstream.h and style_img.cpp. Used for flag-dependent TRE7 fields,
   GMP embedded subfile offsets, variable-length integers, reserved coordinate bits,
-  class/local/global attribute lengths, marine soundings and initial marine type styles.
+  class/local/global attribute lengths, marine soundings, compressed marine information text, and initial marine type styles.
   End-of-stream delta escapes follow DeltaStream::readNext/atEnd: retain complete
   coordinate pairs and ignore an incomplete trailing pair within the declared bytes.
 
@@ -45,3 +45,15 @@ Some public polygon definitions specify invisible areas; the viewer now draws
 simplified outlines and a light tint to make their geometry inspectable.
 No proprietary Garmin symbol images are bundled; marker drawings are simple
 canvas geometry and do not reproduce the full Garmin renderer.
+
+## Embedded photography and elevation
+
+`src/media.rs` uses the observed IMG photo-point/image-table layout and bounded
+JPEG EXIF thumbnail parsing. The raster/photo section descriptors were checked
+against GPXSee's `lblfile.cpp` and `rgnfile.cpp`.
+
+`src/terrain.rs` and `src/jls.rs` adapt the DEM layout and headerless JPEG-LS
+decoder from GPXSee (`demfile.cpp`, `jls.cpp`, `jls.h`), Copyright (C) Martin Tůma
+and contributors, GPL-3.0. Source: https://github.com/tumic0/GPXSee/tree/master/src/map/IMG.
+The project remains GPL-3.0-only; chart content retains its own rights.
+

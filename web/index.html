@@ -1,13 +1,13 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Chart Viewer</title><link rel="stylesheet" href="/style.css"><script src="/features.js" defer></script><script src="/view.js" defer></script><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Chart Viewer</title><link rel="stylesheet" href="/style.css"><script src="/features.js" defer></script><script src="/view.js" defer></script><script src="/photos.js" defer></script><script src="/terrain.js" defer></script><script src="/routing.js" defer></script><script src="/app.js" defer></script></head>
 <body>
 <header class="top-bar">
   <div class="header-title"><span class="eyebrow">CHART VIEWER</span><strong>Selected chart</strong></div>
   <form class="place-search" role="search">
     <label for="place-query">Find a place</label>
     <div class="search-input"><input id="place-query" type="search" placeholder="Island, harbour, town…" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-results" aria-describedby="search-status" disabled><button id="search-clear" aria-label="Clear search" type="button">×</button><button type="submit" class="search-submit">Search</button></div>
-    <p id="search-status" class="muted" role="status" aria-live="polite">Enter at least two characters.</p>
+    <p id="search-status" class="muted" role="status" aria-live="polite">Enter a place name. One or two characters match exact names.</p>
     <div id="search-suggestions" hidden><ul id="search-results" role="listbox" aria-label="Place suggestions" hidden></ul><button id="show-all-results" type="button">View all results · Enter</button></div>
   </form>
   <div class="header-status"><div id="build-status" role="status" aria-live="polite" hidden><span class="loading-spinner" aria-hidden="true"></span><span id="build-status-text"></span></div><span id="status" role="status">Starting…</span></div>
@@ -25,15 +25,19 @@
   <p class="intro">Browse a chart supplied by you, read directly from a local file.</p>
   <div class="tag"><span></span> Original file · read-only</div>
   <section><h2>Chart selection</h2><label for="chart-select">Available on this server</label><select id="chart-select" aria-label="Select chart"></select><p id="chart-support" class="muted"></p><p id="active-chart" class="muted" aria-live="polite"></p><div id="chart-overlays"></div></section>
+  <section id="route-planning"><h2>Route planning</h2><div class="route-actions"><button id="route-start" type="button" aria-pressed="false">Automatic route</button><button id="route-manual" type="button" aria-pressed="false">Plot route</button><button id="route-finish" type="button" disabled>Finish</button><button id="route-undo" type="button" disabled>Undo point</button><button id="route-clear" type="button" disabled>Clear</button></div><label class="route-margin" for="route-margin">Obstacle margin <select id="route-margin"><option value="0">0 m</option><option value="5">5 m</option><option value="10" selected>10 m</option><option value="20">20 m</option><option value="40">40 m</option><option value="100">100 m</option></select></label><p class="muted">Automatic routes only; the grid adds extra clearance.</p></section>
   <section><h2>Chart layers</h2><div id="layers">
     <label><input type="checkbox" data-layer="land" checked><i class="swatch land"></i>Land & coast</label>
     <label><input type="checkbox" data-layer="water" checked><i class="swatch water"></i>Depth areas & contours</label>
     <label><input type="checkbox" data-layer="depth" checked><span class="sample">8.4</span>Soundings <small>m</small></label>
     <label><input type="checkbox" data-layer="symbols" checked><span class="sample symbol">◇</span>Navigation marks & features</label>
+    <div class="layer-row"><label><input type="checkbox" data-layer="speedAreas"><i class="swatch speed-areas"></i>Speed limit areas</label><span class="layer-warning"><button type="button" aria-label="Speed limit areas warning" aria-describedby="speed-warning">⚠</button><span id="speed-warning" role="tooltip">Shows identifiable chart speed text and areas. Text markers do not define area boundaries; coverage may be incomplete and limits may be outdated.</span></span></div>
+    <div class="layer-row"><label><input type="checkbox" data-layer="experimentalSpeedAreas"><i class="swatch experimental-speed-areas"></i>Experimental speed limits</label><span class="layer-warning"><button type="button" aria-label="Experimental speed limits warning" aria-describedby="experimental-speed-warning">⚠</button><span id="experimental-speed-warning" role="tooltip">Possible areas inferred from chart text inside them. They may be other restrictions; boundaries and limits are unverified.</span></span></div>
     <label><input type="checkbox" data-layer="unknownAreas"><i class="swatch unidentified"></i>Unidentified areas</label>
     <label><input type="checkbox" data-layer="text" checked><span class="sample">Aa</span>Place names & labels</label>
     <label><input type="checkbox" data-layer="fishing"><span class="sample">≋</span>Extra fishing contours</label>
   </div></section>
+  <section><h2>Harbour photographs</h2><label><input id="show-photos" type="checkbox" checked>Aerial photo locations</label><p id="photo-status" role="status">Photographs appear at camera markers.</p><ul id="photo-list" aria-label="Photographs in this view"></ul></section>
   <section><h2>Chart source</h2><p id="source">User-supplied chart</p><p class="muted">Experimental rendering</p><details><summary>Support & limitations</summary><ul id="limitations"></ul><p>Symbols are simplified. Light sectors and full chart attributes are not displayed. Depth-area colors have no verified depth legend.</p></details></section>
   <section class="readout"><h2>Decoding</h2><div id="stats" aria-live="polite">Waiting for chart data…</div><details id="errors"><summary id="error-count">Decoding status</summary><pre id="error-list"></pre></details></section>
   <footer>Technical prototype · not for navigation</footer>
@@ -41,18 +45,37 @@
 </aside>
 <main>
   <div id="map"><canvas id="chart" aria-label="Chart with pan and zoom" tabindex="0"></canvas>
+    <div id="speed-here" role="status" aria-live="polite" hidden></div>
     <div id="map-loading" role="status" aria-live="polite" hidden><span class="loading-spinner" aria-hidden="true"></span>Loading chart…</div>
-    <div class="map-tools"><button id="zoom-in" aria-label="Zoom in">+</button><button id="zoom-out" aria-label="Zoom out">−</button><button id="reset" title="Reset view" aria-label="Reset view">⌂</button><button id="coverage" title="Fit chart coverage" aria-label="Fit chart coverage">⊞</button></div>
+    <div class="map-tools"><button id="zoom-in" aria-label="Zoom in">+</button><button id="zoom-out" aria-label="Zoom out">−</button><button id="reset" title="Reset view" aria-label="Reset view">⌂</button><button id="coverage" title="Fit chart coverage" aria-label="Fit chart coverage">⊞</button><button id="locate" type="button" title="Show my location" aria-label="Show my location" aria-pressed="false">◎</button></div>
+    <div id="location-marker" aria-label="Your location" hidden></div><div id="location-status" role="status" aria-live="polite" hidden></div>
     <div class="north">N<span>↑</span></div>
     <div class="view-controls" aria-label="Chart perspective">
       <button id="view-3d" type="button" aria-pressed="false" aria-controls="view-tilt">3D view</button>
-      <div id="view-tilt" hidden><label for="pitch">Tilt <output id="pitch-value" for="pitch">45°</output></label><input id="pitch" type="range" min="0" max="60" step="5" value="45" aria-describedby="view-note"></div>
-      <p id="view-note" hidden>Chart plane · no terrain or seabed heights</p>
+      <div id="view-tilt" hidden><label for="pitch">Tilt <output id="pitch-value" for="pitch">45°</output></label><input id="pitch" type="range" min="0" max="60" step="1" value="45" aria-describedby="view-note"></div>
+      <div id="relief-controls" hidden><label><input id="show-relief" type="checkbox" checked>Terrain & seabed</label><label for="height-scale">Height scale <output id="height-value" for="height-scale">3×</output></label><input id="height-scale" type="range" min="1" max="10" value="3" step="1"><p id="terrain-status" role="status">Heights come from chart DEM where available.</p></div>
+      <p id="view-note" hidden>Right-drag to rotate and tilt</p>
     </div>
     <div id="tooltip" role="tooltip" hidden></div>
+    <div id="route-context" aria-label="Automatic route" hidden><button id="context-start" type="button">Set route start here</button><button id="context-end" type="button">Set route destination here</button></div>
+    <div id="route-info" aria-label="Route information" hidden>
+      <div class="route-info-header"><span id="route-kind">Automatic route</span><button id="route-info-clear" type="button" aria-label="Clear route" title="Clear route">×</button></div>
+      <div id="route-distance" hidden><strong id="route-distance-value"></strong><span>nautical miles</span></div>
+      <p id="route-meta" hidden></p><p id="route-depth" role="status" aria-live="polite" hidden></p><p id="route-status" role="status" aria-live="polite"></p>
+      <p id="route-hint" hidden>Drag points to adjust your route.</p>
+      <p id="route-warning">Experimental · Depth and hazards are not verified. Not for navigation.</p>
+    </div>
     <div class="map-bottom"><span id="scale" title="Scale at the bottom of the view"></span><span id="coords">Drag to pan · scroll to zoom</span></div>
     <div id="empty" hidden>No chart data in this view<br><button id="return">Fit chart coverage</button></div>
   </div>
   <div class="bottom-bar"><span><i></i> Read directly from chart</span><span id="detail">—</span><span>WGS 84 · depth in meters</span></div>
 </main>
+<dialog id="speed-confirm" aria-labelledby="speed-confirm-title" aria-describedby="speed-confirm-message"><h2 id="speed-confirm-title"></h2><p id="speed-confirm-message"></p><div class="speed-confirm-actions"><button id="speed-cancel" type="button">Cancel</button><button id="speed-accept" type="button">I understand</button></div></dialog>
+<dialog id="photo-dialog" aria-labelledby="photo-title">
+  <div class="photo-header"><h2 id="photo-title">Harbour photograph</h2><button id="photo-close" type="button" aria-label="Close photograph">×</button></div>
+  <p id="photo-caption"></p><p id="photo-loading" role="status"></p>
+  <div class="photo-frame"><img id="photo-image" alt="" hidden></div>
+  <div class="photo-actions"><button id="photo-previous" type="button">← Previous</button><button id="photo-zoom" type="button">Zoom photo</button><button id="photo-retry" type="button">Reload</button><button id="photo-next" type="button">Next →</button></div>
+  <div id="photo-thumbnails" aria-label="Photographs of this location"></div>
+</dialog>
 </body></html>

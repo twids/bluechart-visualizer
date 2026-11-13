@@ -3,11 +3,13 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
-RUN cargo test --release --locked -j 2 && cargo build --release --locked -j 2
+RUN --mount=type=cache,id=bluechart-rust-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=bluechart-rust-target,target=/build/target \
+    cargo test --release --locked -j 2 && cargo build --release --locked -j 2 && cp target/release/bluechart /build/bluechart
 
 FROM debian:bookworm-slim
 WORKDIR /app
-COPY --from=build /build/target/release/bluechart /usr/local/bin/bluechart
+COPY --from=build /build/bluechart /usr/local/bin/bluechart
 COPY LICENSE THIRD_PARTY.md ./
 USER 10001:10001
 EXPOSE 8765

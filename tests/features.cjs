@@ -1,6 +1,6 @@
 // Synthetic taxonomy and picking regressions; contains no chart content.
 const assert=require('node:assert/strict');
-const {describe,layer,HitIndex}=require('../web/features.js');
+const {describe,layer,HitIndex,speedPoint: isSpeedPoint,speedAreas,experimentalSpeedAreas}=require('../web/features.js');
 const feature=(kind,type)=>({kind,type});
 assert.equal(describe(feature('point',0x10409)).name,'Marine farm');
 assert.equal(describe(feature('polygon',0x10409)).name,'Danger area');
@@ -15,6 +15,24 @@ assert.equal(layer(feature('line',0x10309)),'water');
 assert.equal(layer(feature('point',0x10600)),'text');
 assert.equal(layer(feature('line',0x10106)),'symbols','overhead cables are not hidden with land');
 assert.equal(layer(feature('polygon',0x10301)),'water');
+const square={kind:'polygon',type:0x10507,coords:[[0,0],[1,0],[1,1],[0,1]],label:''};
+const speedBoundary={kind:'line',type:0x10507,coords:[[1,0],[0,0]],label:'FARTBEGRÄNSNING,8 KNOP'};
+assert.equal(speedAreas([square,speedBoundary])[0].label,speedBoundary.label,'a shared edge associates a speed label');
+assert.equal(speedAreas([{...square,label:'Fartbegränsning,5 knop'}]).length,1);
+assert.equal(speedAreas([square,{...speedBoundary,coords:[[1,0],[2,0]]}]).length,0,'a single shared vertex is insufficient');
+assert.equal(speedAreas([square,{...speedBoundary,label:'Restricted area'}]).length,0);
+assert.equal(speedAreas([square,speedBoundary,{...speedBoundary,label:'FARTBEGRÄNSNING,5 KNOP'}]).length,0,'conflicting labels are not guessed');
+assert.equal(speedAreas([{...square,type:0x1050e,label:'MAX 7 KN 15/5 - 31/8'}])[0].label,'MAX 7 KN 15/5 - 31/8');
+assert.equal(speedAreas([{...square,type:0x1050e,label:'Consideration Area'}]).length,0,'generic area types do not imply a speed limit');
+assert.equal(speedAreas([{...square,type:0x1050e,label:''},speedBoundary]).length,0,'an adjacent labeled line does not establish the extent of an unidentified area');
+const candidate={...square,type:0x1050e,tile:'M1'};
+const speedPoint=(label,coords=[.5,.5],tile='M1')=>({kind:'point',type:0x10500,label,coords:[coords],tile});
+assert.equal(experimentalSpeedAreas([candidate,speedPoint('8 Kn')])[0].label,'8 kn');
+assert.equal(experimentalSpeedAreas([candidate,speedPoint('8 Kn',[2,2])]).length,0,'outside text is not associated');
+assert.equal(experimentalSpeedAreas([candidate,speedPoint('8 Kn',[.5,.5],'M2')]).length,0,'different tiles are not associated');
+assert.equal(experimentalSpeedAreas([candidate,speedPoint('8 Kn'),speedPoint('5 Kn')]).length,0,'conflicting speeds are excluded');
+assert.equal(experimentalSpeedAreas([candidate,speedPoint('8 Kn 1/5 - 30/9')]).length,0,'conditional limits are excluded');
+assert.equal(experimentalSpeedAreas([{...candidate,label:'Nature reserve'},speedPoint('8 Kn')]).length,0,'labelled areas are not reclassified');
 const index=new HitIndex(),area=feature('polygon',0x10507),line=feature('line',0x10402),point=feature('point',0x1040a);
 index.add(area,[[0,0],[200,0],[200,200],[0,200]],true);
 assert.equal(index.pick(100,100).f,area);
@@ -33,3 +51,8 @@ assert.equal(index.pick(100,100).f,area,'large geometry uses the bounded grid fa
 index.clear();index.add(feature('polygon',0x4b),[[0,0],[200,0],[200,200],[0,200]],true);
 assert.equal(index.pick(100,100),null,'chart container backgrounds are not selectable');
 console.log('Feature taxonomy and geometry picking checks passed');
+
+assert.equal(isSpeedPoint({kind:'point',type:0x10802,label:'Maximum speed, 12 kn'}),true);
+assert.equal(isSpeedPoint({kind:'point',type:0x10802,label:'Maximum speed, 7 kn'}),true);
+assert.equal(isSpeedPoint({kind:'point',type:0x10802,label:'No anchoring'}),false);
+assert.equal(isSpeedPoint({kind:'point',type:0x10500,label:'Maximum speed, 12 kn'}),false);

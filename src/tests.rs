@@ -406,7 +406,6 @@ async fn search_api_scope_and_unavailable_indexes() {
     assert_eq!(data["results"][0]["label"], "Östergård");
     assert_eq!(data["results"][0]["coordinates"], json!([18., 59.]));
     for raw in [
-        "q=x".into(),
         "q=%GG".into(),
         "q=%FF".into(),
         "chart=unknown&q=harbour".into(),
@@ -616,4 +615,23 @@ fn trailing_delta_extensions_do_not_create_partial_coordinates() {
             "declared byte lengths remain strict"
         );
     }
+}
+
+#[test]
+fn marine_information_reference_is_preserved() {
+    let bytes = [0x08, 0x82, 0, 0, 0, 0, 0xa0, 0x34, 0x12];
+    let mut at = 0;
+    let feature = format::decode(
+        &bytes,
+        &mut at,
+        &sub(),
+        "point",
+        true,
+        format::Config::default(),
+    )
+    .unwrap();
+    assert_eq!(feature.typ, 0x10802);
+    assert_eq!(feature.label_mode, "marine_info");
+    assert_eq!(feature.label_ref, 0x1234);
+    assert_eq!(at, bytes.len());
 }
