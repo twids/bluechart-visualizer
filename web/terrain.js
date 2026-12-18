@@ -1,54 +1,195 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 'use strict';
-const ChartTerrain={create({project,redraw,enabled,getBounds}){
- const toggle=document.getElementById('show-relief'),scale=document.getElementById('height-scale'),status=document.getElementById('terrain-status');
- let grid=null,chart=null,sequence=0,controller=null;
- const active=()=>enabled()&&toggle.checked;
- function clear(){++sequence;controller?.abort();grid=null;chart=null;status.textContent='Heights come from chart DEM where available.'}
- async function load(id,bounds=getBounds()){
-  chart=id;const request=++sequence;controller?.abort();
-  if(!active()||!id){grid=null;status.textContent=enabled()?'Chart plane · relief disabled.':'Heights appear in 3D view.';return}
-  controller=new AbortController();status.textContent='Loading terrain and seabed…';
-  try{
-   const response=await fetch(`/api/terrain?chart=${encodeURIComponent(id)}&bbox=${bounds.join(',')}`,{signal:controller.signal});const data=await response.json();
-   if(request!==sequence)return;if(!response.ok)throw Error(data.error||'Terrain unavailable');
-   grid=data.available?data:null;
-   status.textContent=grid?'Terrain & seabed · chart DEM':'No DEM heights in this area · chart plane.';
-   redraw();
-  }catch(e){if(request!==sequence||e.name==='AbortError')return;grid=null;status.textContent='Heights unavailable here · chart plane.';redraw()}
- }
- function color(z,light){
-  const a=z<0?Math.min(1,-z/100):Math.min(1,z/200);
-  const near=z<0?[167,218,229]:[189,197,148],far=z<0?[32,85,125]:[105,121,77];
-  return `rgb(${near.map((c,i)=>Math.round(Math.max(0,Math.min(255,(c+(far[i]-c)*a)*light)))).join(',')})`;
- }
- function draw(ctx,camera){
-  if(!active()||!grid)return;
-  const {width:w,height:h,bounds:b,elevations_m:heights}=grid,exaggeration=Number(scale.value);
-  const lat=(b[1]+b[3])/2,units=1/(111320*Math.cos(lat*Math.PI/180));
-  const points=heights.map((z,i)=>{
-   if(z===null)return null;const x=i%w,y=Math.floor(i/w),p=project([b[0]+(b[2]-b[0])*x/(w-1),b[3]-(b[3]-b[1])*y/(h-1)]);
-   const xyz=[p[0],p[1],z*units*exaggeration],screen=camera.screen(xyz);
-   const dy=-(p[0]-camera.center[0])*camera.yawSin-(p[1]-camera.center[1])*camera.yawCos;
-   return {xyz,screen,z,depth:dy*camera.sin+xyz[2]*camera.cos};
-  });
-  const triangles=[];
-  for(let y=0;y<h-1;y++)for(let x=0;x<w-1;x++){
-   const i=y*w+x;
-   for(const indices of [[i,i+1,i+w],[i+1,i+w+1,i+w]]){
-    const tri=indices.map(n=>points[n]);if(tri.some(p=>!p||!Number.isFinite(p.screen[0])))continue;
-    const [a,b,c]=tri,ab=b.xyz.map((v,j)=>v-a.xyz[j]),ac=c.xyz.map((v,j)=>v-a.xyz[j]);
-    let n=[ab[1]*ac[2]-ab[2]*ac[1],ab[2]*ac[0]-ab[0]*ac[2],ab[0]*ac[1]-ab[1]*ac[0]];if(n[2]<0)n=n.map(v=>-v);
-    const length=Math.hypot(...n)||1,light=.7+.35*Math.max(0,(-.4*n[0]+.3*n[1]+.86*n[2])/length);
-    triangles.push({tri,depth:(a.depth+b.depth+c.depth)/3,fill:color((a.z+b.z+c.z)/3,light)});
-   }
+const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
+  const $ = id=>document.getElementById(id);
+  const target=$('chart'), toggle=$('show-relief'), status=$('terrain-status');
+  const scale=$('height-scale'), depth=$('depth-scale'), coverage=$('show-coverage');
+  const cache=new Map();
+  let active=[], previous=[], renderer=null, chart=null, sequence=0, controller=null;
+  let mode='surface', lost=false, visible=false, points=[], polygons=[], loading=null;
+  let marks=new Map(), ready=false;
+  const isOn=()=>enabled() && toggle.checked;
+  function report(text,state,busy=false) {
+    status.dataset.coverage=state;
+    status.setAttribute('aria-busy',String(busy));
+    ChartI18n.set(status,text);
   }
-  triangles.sort((a,b)=>a.depth-b.depth);
-  ctx.save();ctx.lineWidth=.4;
-  for(const {tri,fill} of triangles){ctx.beginPath();tri.forEach((p,i)=>i?ctx.lineTo(...p.screen):ctx.moveTo(...p.screen));ctx.closePath();ctx.fillStyle=fill;ctx.strokeStyle=fill;ctx.fill();ctx.stroke()}
-  ctx.restore();
- }
- toggle.onchange=()=>{if(chart)load(chart);redraw()};
- scale.oninput=()=>{document.getElementById('height-value').textContent=`${scale.value}×`;redraw()};
- return {load,draw,clear};
+  function cancel(){
+    sequence++;controller?.abort();controller=null;
+  }
+  function clear(){
+    cancel();chart=null;active=[];previous=[];polygons=[];points=[];
+    marks.clear();renderer?.clear();visible=false;ready=false;
+    target.dataset.renderer='flat';
+    report('Heights come from chart DEM where available.','none');
+  }
+  function fallback(reason) {
+    visible=false;ready=false;marks.clear();target.dataset.renderer='flat';
+    report(reason,'unavailable');
+  }
+  async function ensureRenderer(){
+    if(lost)throw Error('WebGL unavailable');
+    if(renderer)return renderer;
+    if(!loading)loading=import('./relief.js').then(module=>{
+      renderer=module.createRelief({
+        onLoss(){
+          lost=true;cancel();fallback('WebGL unavailable · chart plane.');redraw();
+        },
+        onRestore(){
+          lost=false;renderer?.clear();if(chart)load(chart);
+        }
+      });
+      return renderer;
+    }).finally(()=>{loading=null});
+    return loading;
+  }
+  async function read(id,tile,signal) {
+    const key=id+':'+tile.key;
+    if(cache.has(key)){
+      const grid=cache.get(key);
+      cache.delete(key);cache.set(key,grid);
+      return grid;
+    }
+    const query=new URLSearchParams({chart:id,bbox:tile.bounds.join(','),size:tile.size});
+    const response=await fetch('/api/terrain?'+query,{signal});
+    if(!response.ok)throw Error('Terrain unavailable');
+    const data=await response.json();
+    if(data.chart_id && data.chart_id!==id)throw Error('Chart changed');
+    if(!data.available && !data.elevations_m)Object.assign(data,{
+      width:2,height:2,elevations_m:[null,null,null,null],bounds:tile.bounds
+    });
+    if(!TerrainGrid.valid(data))throw Error('Invalid terrain grid');
+    if(!signal.aborted){
+      cache.set(key,data);
+      while(cache.size>40)cache.delete(cache.keys().next().value);
+    }
+    return data;
+  }
+  async function load(id,areas=polygons,items=points) {
+    cancel();
+    const request=sequence;
+    if(chart!==id){renderer?.clear();active=[];previous=[];ready=false}
+    chart=id;polygons=areas;points=items;
+    if(!id||!isOn()){
+      active=[];previous=[];renderer?.clear();ready=false;
+      report(enabled()?'Chart plane · relief disabled.':'Heights appear in 3D view.','disabled');
+      return;
+    }
+    const camera=getCamera();
+    const tiles=TerrainGrid.plan(camera);
+    if(!tiles.length||!items.length){
+      ready=false;active=[];previous=[];renderer?.clear();
+      report('No DEM heights in this area · chart plane.','none');redraw();return;
+    }
+    controller=new AbortController();
+    const signal=controller.signal;
+    report('Loading terrain and seabed…','loading',true);
+    try{await ensureRenderer()}
+    catch{
+      if(request===sequence){fallback('WebGL unavailable · chart plane.');redraw()}
+      return;
+    }
+    if(request!==sequence)return;
+    let next=0,failed=0;
+    const complete=[];
+    async function worker(){
+      while(next<tiles.length && !signal.aborted){
+        const tile=tiles[next++];
+        try{
+          const grid=await read(id,tile,signal);
+          if(signal.aborted)return;
+          complete.push({...tile,grid});
+        }catch(error){if(signal.aborted)return;failed++}
+      }
+    }
+    await Promise.all([worker(),worker()]);
+    if(request!==sequence || !isOn())return;
+    previous=complete;
+    active=complete.filter(t=>t.grid.available);
+    ready=active.length>0;
+    if(!ready){
+      renderer?.clear();
+      report(failed?'Heights unavailable here · chart plane.':'No DEM heights in this area · chart plane.',failed?'unavailable':'none');
+    }else{
+      const partial=failed||complete.some(t=>t.grid.available<t.grid.width*t.grid.height);
+      const spacing=active.flatMap(t=>t.grid.source_spacing_m||[]).filter(Number.isFinite);
+      let label=partial?'Partial DEM · gaps on chart plane':'Chart DEM';
+      if(spacing.length)label+=' · ~'+Math.round(Math.max(...spacing))+' m source spacing';
+      report(label,partial?'partial':'full');
+    }
+    redraw();
+  }
+  function showGaps(ctx,camera){
+    if(!coverage.checked)return;
+    ctx.save();ctx.fillStyle='rgba(170,89,28,.32)';
+    // Coalesce missing cells in a row before projection. Only a diagnostic
+    // overlay, never substitute zero for a missing elevation.
+    for(const {grid} of previous){
+      const {width:w,height:h,elevations_m:z,bounds:b}=grid;
+      const p=(x,y)=>[b[0]+x/(w-1)*(b[2]-b[0]),TerrainGrid.mercator(b[3]-y/(h-1)*(b[3]-b[1]))];
+      for(let j=0;j<h-1;j++){
+        let start=-1;
+        for(let i=0;i<w;i++){
+          const k=j*w+i;
+          const missing=i<w-1&&(z[k]==null||z[k+1]==null||z[k+w]==null||z[k+w+1]==null);
+          if(missing && start<0)start=i;
+          if(!missing && start>=0){
+            for(const path of camera.paths([p(start,j),p(i,j),p(i,j+1),p(start,j+1)],true)){
+              ctx.beginPath();for(const point of path)ctx.lineTo(...point);ctx.fill();
+            }
+            start=-1;
+          }
+        }
+      }
+    }
+    ctx.restore();
+  }
+  function draw(ctx,camera,layers){
+    marks.clear();visible=false;target.dataset.renderer='flat';
+    if(!isOn())return;
+    if(renderer && !lost && ready){
+      try{
+        marks=renderer.render(ctx,camera,active,polygons,points,{
+          ...layers, bottom:mode==='seabed', heightScale:+scale.value,
+          depthScale:+depth.value, night:document.documentElement.dataset.theme==='dark'
+        });
+        visible=true;target.dataset.renderer='webgl';
+      }catch(error){
+        console.warn('Terrain renderer fell back to the chart plane',error);
+        fallback('WebGL unavailable · chart plane.');
+      }
+    }
+    showGaps(ctx,camera);
+  }
+  function configure({view,exaggeration,bathymetry,relief}={}){
+    mode=view==='seabed'?'seabed':'surface';
+    if([true,false].includes(relief))toggle.checked=relief;
+    if(Number.isFinite(exaggeration)&&exaggeration>=1&&exaggeration<=10)scale.value=String(exaggeration);
+    if(Number.isFinite(bathymetry)&&bathymetry>=1&&bathymetry<=10)depth.value=String(bathymetry);
+    $('mode-surface').setAttribute('aria-pressed',String(mode==='surface'));
+    $('mode-seabed').setAttribute('aria-pressed',String(mode==='seabed'));
+    $('height-value').textContent=scale.value+'×';
+    $('depth-value').textContent=depth.value+'×';
+    $('depth-control').hidden=mode!=='seabed';
+    $('contour-key').hidden=mode!=='seabed'||!toggle.checked;
+    for (const id of ['mode-surface','mode-seabed'])$(id).disabled=!toggle.checked;
+    $('relief-options').hidden=!toggle.checked;
+  }
+  const state=()=>({view:mode,exaggeration:+scale.value,bathymetry:+depth.value,relief:toggle.checked});
+  function change(view=mode){
+    configure({view});saveView();redraw();
+  }
+  $('mode-surface').onclick=()=>change('surface');
+  $('mode-seabed').onclick=()=>change('seabed');
+  scale.oninput=depth.oninput=()=>change();
+  coverage.onchange=()=>redraw();
+  toggle.onchange=()=>{configure({view:mode});saveView();if(chart)load(chart);redraw()};
+  configure();
+  return {load,draw,clear,cancel,configure,state,
+    symbol:f=>marks.get(f),
+    offset:(p,anchor)=>visible?renderer.offset(p,anchor):0,
+    pick:(x,y)=>visible?renderer.pick(x,y):null,
+    get seabed(){return visible&&mode==='seabed'},
+    get visible(){return visible}
+  };
 }};

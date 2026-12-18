@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+'use strict';
+const assert=require('node:assert/strict');
+const {Camera}=require('../web/view.js');
+const {plan,valid,sample,mercator,latitude,LIMIT}=require('../web/terrain-grid.js');
+const center=[18,mercator(59)];
+const options={width:1620,height:940,scale:26000,pitch:45,center};
+const tiles=plan(new Camera(options));
+const keys=new Set(tiles.map(t=>t.key));
+assert.equal(tiles.length,keys.size);
+assert(tiles.some(t=>t.size===129));
+const shifted=plan(new Camera({...options,center:[18.000001,center[1]]}));
+assert.deepEqual(shifted.map(t=>t.key),tiles.map(t=>t.key));
+assert.deepEqual(shifted.map(t=>t.bounds),tiles.map(t=>t.bounds));
+for(const [width,height] of [[320,740],[1640,900],[2500,480],[1200,1200]]) {
+ for(const pitch of [0,20,45,60])for(const yaw of [0,.12,1.56,2.1,-.9])for(const scale of [7,420,29000,800000]){
+  const camera=new Camera({width,height,scale,pitch,yaw,center}),grid=plan(camera);
+  assert(grid.length<=LIMIT);
+  for(const t of grid){
+   assert([65,129].includes(t.size));
+   assert(t.bounds.every(Number.isFinite));
+   assert(t.bounds[0]>=-180&&t.bounds[2]<=180&&t.bounds[1]>=-85&&t.bounds[3]<=85);
+  }
+  for(let i=0;i<=10;i++)for(let j=0;j<=10;j++){
+   const [x,y]=camera.ground(width*i/10,height*j/10),lat=latitude(y);
+   if(Math.abs(x)>180||Math.abs(lat)>85)continue;
+   assert(grid.some(({bounds:[w,s,e,n]})=>w<=x+1e-10&&e>=x-1e-10&&s<=lat+1e-10&&n>=lat-1e-10),
+     'visible chart plane has a tile at '+JSON.stringify({x,lat,pitch,yaw,width,height,scale}));
+  }
+ }
+}
+const data={bounds:[0,0,1,1],width:2,height:2,elevations_m:[1,3,-1,-3]};
+assert(valid(data));
+assert.equal(sample(data,.5,.5),0);
+assert(Math.abs(sample(data,.3,1)-1.6)<1e-12);
+assert.equal(sample(data,1,0),-3);
+assert.equal(sample(data,-.01,0),null);
+data.elevations_m[0]=null;
+assert(valid(data));assert.equal(sample(data,.5,.5),null);assert.equal(sample(data,1,.5),0);
+data.elevations_m[0]=Infinity;
+assert(!valid(data));
+assert(!valid({...data,width:130}));
+assert(!valid({...data,elevations_m:[1]}));
+console.log('Terrain planning covers the view, stays bounded, reuses grids and preserves missing samples');

@@ -1,25 +1,33 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 'use strict';
 const ChartPhotos={create({map,screen,getBounds}){
+ const {set,attr}=ChartI18n;
  const toggle=document.getElementById('show-photos'),status=document.getElementById('photo-status'),list=document.getElementById('photo-list');
  const dialog=document.getElementById('photo-dialog'),picture=document.getElementById('photo-image'),caption=document.getElementById('photo-caption');
  const markers=document.createElement('div');markers.id='photo-markers';map.append(markers);
  let chart=null,photoChart=null,photos=[],generation=0,controller=null,groups=[],group=[],active=0,returnFocus=null;
- const icon='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></svg>';
+ const ns='http://www.w3.org/2000/svg',icon=document.createElementNS(ns,'svg');
+ const body=document.createElementNS(ns,'path'),lens=document.createElementNS(ns,'circle');
+ icon.setAttribute('viewBox','0 0 24 24');icon.setAttribute('aria-hidden','true');
+ body.setAttribute('d','M3 7h4l2-3h6l2 3h4v13H3z');
+ lens.setAttribute('cx','12');lens.setAttribute('cy','13');lens.setAttribute('r','4');
+ icon.append(body,lens);
  function imageUrl(photo,thumbnail=false){return `/api/photo?chart=${encodeURIComponent(photoChart)}&tile=${encodeURIComponent(photo.tile)}&image=${photo.image}${thumbnail?'&thumbnail=1':''}`}
  function show(index){
   active=index;const photo=group[active];if(!photo)return;
-  document.getElementById('photo-title').textContent=photo.label||'Harbour photograph';
-  caption.textContent=`${photo.perspective?'Perspective aerial photo':'Overhead aerial photo'} · ${active+1} of ${group.length}`;
+  if(photo.label)document.getElementById('photo-title').textContent=photo.label;
+  else set('photo-title','Harbour photograph');
+  set(caption,photo.perspective?'Perspective aerial photo · {i} of {n}':'Overhead aerial photo · {i} of {n}',{i:active+1,n:group.length});
   document.getElementById('photo-previous').disabled=active===0;document.getElementById('photo-next').disabled=active===group.length-1;
-  picture.alt=`${photo.perspective?'Perspective':'Overhead'} photograph of ${photo.label||'this location'}`;
-  picture.hidden=true;document.getElementById('photo-loading').textContent='Loading photograph…';
+  if(photo.label)attr(picture,'alt',photo.perspective?'Perspective photograph of {label}':'Overhead photograph of {label}',{label:photo.label});
+  else attr(picture,'alt',photo.perspective?'Perspective photograph of this location':'Overhead photograph of this location');
+  picture.hidden=true;set('photo-loading','Loading photograph…');
   picture.style.width='';picture.classList.remove('photo-zoomed');
   picture.onload=()=>{picture.hidden=false;document.getElementById('photo-loading').textContent=''};
-  picture.onerror=()=>{document.getElementById('photo-loading').textContent='Could not load this photograph. Select another image or try again.'};
+  picture.onerror=()=>set('photo-loading','Could not load this photograph. Select another image or try again.');
   picture.src=imageUrl(photo);
   const strip=document.getElementById('photo-thumbnails');strip.replaceChildren();
-  group.forEach((p,i)=>{const button=document.createElement('button'),img=document.createElement('img');button.type='button';button.setAttribute('aria-label',`Photograph ${i+1}`);button.setAttribute('aria-pressed',String(i===active));img.alt='';img.loading='lazy';img.src=imageUrl(p,true);button.append(img);button.onclick=()=>show(i);strip.append(button)});
+  group.forEach((p,i)=>{const button=document.createElement('button'),img=document.createElement('img');button.type='button';attr(button,'aria-label','Photograph {n}',{n:i+1});button.setAttribute('aria-pressed',String(i===active));img.alt='';img.loading='lazy';img.src=imageUrl(p,true);button.append(img);button.onclick=()=>show(i);strip.append(button)});
  }
  function open(items,button,id=chart){photoChart=id;group=items;returnFocus=button;show(0);dialog.showModal()}
  document.getElementById('photo-close').onclick=()=>dialog.close();
@@ -36,24 +44,31 @@ const ChartPhotos={create({map,screen,getBounds}){
   markers.replaceChildren();list.replaceChildren();groups=[];
   for(const photo of photos){let entry=groups.find(g=>g[0].label===photo.label&&Math.hypot(g[0].coordinates[0]-photo.coordinates[0],g[0].coordinates[1]-photo.coordinates[1])<.01);if(entry)entry.push(photo);else groups.push([photo])}
   for(const items of groups){
-   const p=items[0],button=document.createElement('button');button.type='button';button.className='photo-marker';button.photo=p;button.innerHTML=icon;
-   button.setAttribute('aria-label',`Open aerial photos of ${p.label||'this location'}`);button.title=`${p.label||'Harbour'} · ${items.length} photo${items.length===1?'':'s'}`;button.onclick=()=>open(items,button);markers.append(button);
-   const row=document.createElement('li'),link=document.createElement('button');link.type='button';link.textContent=`${p.label||'Harbour'} (${items.length})`;link.onclick=()=>open(items,link);row.append(link);list.append(row);
+   const p=items[0],button=document.createElement('button');button.type='button';button.className='photo-marker';button.photo=p;button.append(icon.cloneNode(true));
+   const n=items.length,label=p.label;
+   attr(button,'aria-label',label?'Open aerial photos of {label}':'Open aerial photos of this location',{label});
+   attr(button,'title',label?(n===1?'{label} · {n} photo':'{label} · {n} photos'):(n===1?'Harbour · {n} photo':'Harbour · {n} photos'),{label,n});
+   button.onclick=()=>open(items,button);markers.append(button);
+   const row=document.createElement('li'),link=document.createElement('button');link.type='button';
+   if(label)link.textContent=`${label} (${n})`;else set(link,'Harbour ({n})',{n});
+   link.onclick=()=>open(items,link);row.append(link);list.append(row);
   }draw();
  }
  async function load(id,bounds=getBounds()){
   if(chart!==id){if(dialog.open)dialog.close();photos=[];render()}
   chart=id;const request=++generation;controller?.abort();
   if(!toggle.checked||!id){photos=[];render();return}
-  controller=new AbortController();status.textContent='Finding photographs…';
+  controller=new AbortController();set(status,'Finding photographs…');
   try{
    const response=await fetch(`/api/photos?chart=${encodeURIComponent(id)}&bbox=${bounds.join(',')}`,{signal:controller.signal});
    const data=await response.json();if(request!==generation)return;if(!response.ok)throw Error(data.error||'Photo lookup failed');
    chart=data.chart_id;photos=data.photos;render();
-   status.textContent=data.in_view?`${data.in_view} photos in this area${data.truncated?' · zoom in to see more':''}.`:data.total?'No photographs in this view.':'No embedded photographs in this chart.';
-  }catch(e){if(request!==generation||e.name==='AbortError')return;photos=[];render();status.textContent='Photographs unavailable for this view.'}
+   if(!data.in_view)set(status,data.total?'No photographs in this view.':'No embedded photographs in this chart.');
+   else if(data.in_view===1)set(status,'1 photo in this area.');
+   else set(status,data.truncated?'{n} photos in this area · zoom in to see more.':'{n} photos in this area.',{n:data.in_view});
+  }catch(e){if(request!==generation||e.name==='AbortError')return;photos=[];render();set(status,'Photographs unavailable for this view.')}
  }
- function clear(){++generation;controller?.abort();photos=[];chart=null;render();if(dialog.open)dialog.close();status.textContent='Photographs appear at camera markers.'}
- toggle.onchange=()=>{if(!toggle.checked){++generation;controller?.abort();photos=[];render();list.hidden=true;status.textContent='Photographs hidden.';if(dialog.open)dialog.close()}else{list.hidden=false;if(chart)load(chart)}};
+ function clear(){++generation;controller?.abort();photos=[];chart=null;render();if(dialog.open)dialog.close();set(status,'Photographs appear at camera markers.')}
+ toggle.onchange=()=>{if(!toggle.checked){++generation;controller?.abort();photos=[];render();list.hidden=true;set(status,'Photographs hidden.');if(dialog.open)dialog.close()}else{list.hidden=false;if(chart)load(chart)}};
  return {load,draw,clear,openPhotos:(id,items,button)=>open(items,button,id)};
 }};

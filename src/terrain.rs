@@ -2,9 +2,90 @@
 // DEM layout and missing-value handling follow GPXSee; see THIRD_PARTY.md.
 use crate::{chart::Chart, format::*, img::Part, jls};
 use anyhow::{ensure, Result};
+use lru::LruCache;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
 const UNIT32: f64 = 360.0 / 4294967296.0;
+const DEFAULT_SIZE: usize = 49;
+const MAX_REQUEST_BLOCKS: usize = 64;
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_BLOCKS: usize = 256;
+
+// Keep native signed samples until interpolation. The source unit and level
+// belong to the key, so data from two resolutions can never alias.
+type BlockKey = (usize, usize, usize); // dataset, level, block
+type Samples = Arc<[Option<i16>]>;
+struct BlockCache {
+    items: LruCache<BlockKey, Samples>,
+    bytes: usize,
+}
+impl BlockCache {
+    fn new() -> Self {
+        Self {
+            items: LruCache::new(NonZeroUsize::new(CACHE_BLOCKS).unwrap()),
+            bytes: 0,
+        }
+    }
+
+    fn insert(&mut self, key: BlockKey, samples: Samples) {
+        let cost = std::mem::size_of_val(&*samples);
+        if cost > CACHE_BYTES {
+            return;
+        }
+        if let Some((_, old)) = self.items.push(key, samples) {
+            self.bytes -= std::mem::size_of_val(&*old);
+        }
+        self.bytes += cost;
+        while self.bytes > CACHE_BYTES {
+            let (_, old) = self.items.pop_lru().unwrap();
+            self.bytes -= std::mem::size_of_val(&*old);
+        }
+    }
+}
+
+// Request-local handles avoid locking the LRU for every sample. The per-read
+// budget includes cache hits so a warm cache cannot bypass the 64-block cap.
+struct GridBlocks<'a> {
+    cache: &'a Mutex<BlockCache>,
+    loaded: HashMap<BlockKey, Samples>,
+}
+impl GridBlocks<'_> {
+    fn get(
+        &mut self,
+        key: BlockKey,
+        decode: impl FnOnce() -> Result<Vec<Option<i16>>>,
+    ) -> Result<&[Option<i16>]> {
+        let count = self.loaded.len();
+        let samples = match self.loaded.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                ensure!(
+                    count < MAX_REQUEST_BLOCKS,
+                    "Terrain request covers too many blocks; zoom in"
+                );
+                let hit = self.cache.lock().unwrap().items.get(&key).cloned();
+                // Never hold the cache lock while reading the chart or decoding JPEG-LS.
+                let block = if let Some(block) = hit {
+                    block
+                } else {
+                    let block: Samples = decode()?.into();
+                    self.cache.lock().unwrap().insert(key, block.clone());
+                    block
+                };
+                entry.insert(block)
+            }
+        };
+        Ok(samples)
+    }
+}
+
+// Block and local sample in one dimension.
+type SampleIndex = (usize, usize);
+
 // Round in the full grid before choosing a block, so samples close to a
 // block boundary belong to the adjacent block instead of becoming gaps.
 fn sample_index(
@@ -12,13 +93,57 @@ fn sample_index(
     block_size: usize,
     blocks: usize,
     last_size: usize,
-) -> Option<(usize, usize)> {
+) -> Option<SampleIndex> {
     if !position.is_finite() || position < 0.0 {
         return None;
     }
     let index = position.round() as usize;
     let total = (blocks - 1) * block_size + last_size;
-    (index < total).then_some((index / block_size, index % block_size))
+    (index < total).then(|| {
+        let block = (index / block_size).min(blocks - 1);
+        (block, index - block * block_size)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    low: SampleIndex,
+    high: SampleIndex,
+    t: f64,
+}
+impl Axis {
+    fn at(position: f64, size: usize, blocks: usize, last: usize, smooth: bool) -> Option<Self> {
+        let index = |p| sample_index(p, size, blocks, last);
+        // An exact source coordinate can differ by a few ULPs after
+        // geographic projection. Do not pull in a missing neighbour at t=0.
+        if !smooth || (position - position.round()).abs() < 5e-7 {
+            let low = index(if smooth { position.round() } else { position })?;
+            return Some(Self {
+                low,
+                high: low,
+                t: 0.0,
+            });
+        }
+        Some(Self {
+            low: index(position.floor())?,
+            high: index(position.ceil())?,
+            t: position.fract(),
+        })
+    }
+
+    // Missing samples with any nonzero weight invalidate the result.
+    fn sample(
+        self,
+        mut read: impl FnMut(SampleIndex) -> Result<Option<f64>>,
+    ) -> Result<Option<f64>> {
+        let Some(a) = read(self.low)? else {
+            return Ok(None);
+        };
+        if self.t == 0.0 {
+            return Ok(Some(a));
+        }
+        Ok(read(self.high)?.map(|b| a + (b - a) * self.t))
+    }
 }
 struct Block {
     offset: usize,
@@ -48,6 +173,7 @@ struct Level {
 }
 pub struct Terrain {
     datasets: Vec<Vec<Level>>,
+    cache: Mutex<BlockCache>,
 }
 impl Terrain {
     fn load(chart: &Chart) -> Result<Self> {
@@ -171,7 +297,10 @@ impl Terrain {
                 datasets.push(levels);
             }
         }
-        Ok(Self { datasets })
+        Ok(Self {
+            datasets,
+            cache: Mutex::new(BlockCache::new()),
+        })
     }
     pub fn get(chart: &Chart) -> Result<Arc<Self>> {
         let mut cached = chart.terrain.lock().unwrap();
@@ -183,72 +312,129 @@ impl Terrain {
         Ok(v)
     }
     pub fn grid(&self, chart: &Chart, bbox: Bounds) -> Result<Value> {
-        let width = 49;
-        let height = 49;
-        let mut values = vec![None; height * width];
-        let target = ((bbox[2] - bbox[0]) / (width - 1) as f64)
-            .max((bbox[3] - bbox[1]) / (height - 1) as f64);
-        let levels: Vec<_> = self
-            .datasets
-            .iter()
-            .map(|d| {
-                d.iter()
-                    .rev()
-                    .find(|l| l.xr <= target * 1.5)
-                    .unwrap_or(&d[0])
-            })
-            .collect();
-        let mut decoded = HashMap::<(usize, usize), Vec<Option<f64>>>::new();
-        for y in 0..height {
-            for x in 0..width {
-                let lon = bbox[0] + (bbox[2] - bbox[0]) * x as f64 / (width - 1) as f64;
-                let lat = bbox[3] - (bbox[3] - bbox[1]) * y as f64 / (height - 1) as f64;
-                for (source, level) in levels.iter().enumerate() {
-                    if lon < level.west || lat > level.north {
+        self.grid_sized(chart, bbox, DEFAULT_SIZE)
+    }
+
+    pub fn grid_sized(&self, chart: &Chart, bbox: Bounds, size: usize) -> Result<Value> {
+        self.read_grid(&chart.id, bbox, size, |level, index, w, h| {
+            level.decode(chart, index, w, h)
+        })
+    }
+
+    fn read_grid(
+        &self,
+        chart_id: &str,
+        bbox: Bounds,
+        size: usize,
+        mut decode: impl FnMut(&Level, usize, usize, usize) -> Result<Vec<Option<i16>>>,
+    ) -> Result<Value> {
+        ensure!(
+            matches!(size, DEFAULT_SIZE | 65 | 129),
+            "Terrain size must be 49, 65 or 129"
+        );
+        let mut values = vec![None; size * size];
+        let mut blocks = GridBlocks {
+            cache: &self.cache,
+            loaded: HashMap::new(),
+        };
+        let mut available = 0;
+        let (mut xr, mut yr) = (0.0_f64, 0.0_f64);
+        let smooth = size != DEFAULT_SIZE;
+        let [west, south, east, north] = bbox;
+        let steps = (size - 1) as f64;
+        // The original 49x49 API keeps its nearest-sample behaviour. Tiled
+        // grids use longitude spacing so adjacent Mercator rows choose the
+        // same DEM level even where the latitude spans differ.
+        let target = if smooth {
+            east - west
+        } else {
+            (east - west).max(north - south)
+        } / steps;
+        let coordinate = |start: f64, end: f64, i: usize| {
+            if smooth && i == size - 1 {
+                end
+            } else {
+                start + (end - start) * i as f64 / steps
+            }
+        };
+        for (source, levels) in self.datasets.iter().enumerate() {
+            if available == values.len() {
+                break;
+            }
+            let lod = levels
+                .iter()
+                .rposition(|l| l.xr <= target * 1.5)
+                .unwrap_or(0);
+            let level = &levels[lod];
+            if east < level.west || south > level.north {
+                continue;
+            }
+            let xs: Vec<_> = (0..size)
+                .map(|x| {
+                    let p = (coordinate(west, east, x) - level.west) / level.xr;
+                    Axis::at(p, level.width, level.cols, level.last_width, smooth)
+                })
+                .collect();
+            if xs.iter().all(Option::is_none) {
+                continue;
+            }
+            let before = available;
+            let scale = if level.feet { 0.3048 } else { 1.0 };
+            for (y, row) in values.chunks_mut(size).enumerate() {
+                let p = (level.north - coordinate(north, south, y)) / level.yr;
+                let Some(ys) = Axis::at(p, level.height, level.rows, level.last_height, smooth)
+                else {
+                    continue;
+                };
+                for (out, x) in row.iter_mut().zip(&xs) {
+                    let Some(x) = x else { continue };
+                    if out.is_some() {
                         continue;
                     }
-                    let px = (lon - level.west) / level.xr;
-                    let py = (level.north - lat) / level.yr;
-                    let Some((col, ix)) =
-                        sample_index(px, level.width, level.cols, level.last_width)
-                    else {
-                        continue;
-                    };
-                    let Some((row, iy)) =
-                        sample_index(py, level.height, level.rows, level.last_height)
-                    else {
-                        continue;
-                    };
-                    let w = if col == level.cols - 1 {
-                        level.last_width
-                    } else {
-                        level.width
-                    };
-                    let h = if row == level.rows - 1 {
-                        level.last_height
-                    } else {
-                        level.height
-                    };
-                    let index = row * level.cols + col;
-                    let key = (source, index);
-                    if !decoded.contains_key(&key) {
-                        ensure!(
-                            decoded.len() < 64,
-                            "Terrain request covers too many blocks; zoom in"
-                        );
-                        decoded.insert(key, level.decode(chart, index, w, h)?);
-                    }
-                    if let Some(v) = decoded[&key][iy * w + ix] {
-                        values[y * width + x] = Some((v * 10.0).round() / 10.0);
-                        break;
+                    let value = ys.sample(|(by, iy)| {
+                        let h = if by == level.rows - 1 {
+                            level.last_height
+                        } else {
+                            level.height
+                        };
+                        x.sample(|(bx, ix)| {
+                            let w = if bx == level.cols - 1 {
+                                level.last_width
+                            } else {
+                                level.width
+                            };
+                            let index = by * level.cols + bx;
+                            let block =
+                                blocks.get((source, lod, index), || decode(level, index, w, h))?;
+                            Ok(block[iy * w + ix].map(f64::from))
+                        })
+                    })?;
+                    if let Some(v) = value {
+                        *out = Some((v * scale * 10.0).round() / 10.0);
+                        available += 1;
                     }
                 }
             }
+            if available > before {
+                xr = xr.max(level.xr);
+                yr = yr.max(level.yr);
+            }
         }
-        let available = values.iter().filter(|v| v.is_some()).count();
-        Ok(
-            json!({"chart_id":chart.id,"bounds":bbox,"width":width,"height":height,"elevations_m":values,"available":available,"blocks":decoded.len(),"source":"chart_dem"}),
-        )
+        let mut result = json!({
+            "chart_id":chart_id, "bounds":bbox, "width":size, "height":size,
+            "elevations_m":values, "available":available, "blocks":blocks.loaded.len(), "source":"chart_dem"
+        });
+        if smooth {
+            // Approximate coarsest native spacing in each direction among
+            // contributors. More output vertices do not imply finer survey data.
+            let lat = ((north + south) / 2.0).to_radians();
+            result["source_spacing_m"] = if available == 0 {
+                Value::Null
+            } else {
+                json!([xr * 111320.0 * lat.cos(), yr * 111320.0])
+            };
+        }
+        Ok(result)
     }
 }
 impl Level {
@@ -258,19 +444,13 @@ impl Level {
         index: usize,
         width: usize,
         height: usize,
-    ) -> Result<Vec<Option<f64>>> {
+    ) -> Result<Vec<Option<i16>>> {
         let b = &self.blocks[index];
-        let meters = |v: i32| {
-            if self.feet {
-                v as f64 * 0.3048
-            } else {
-                v as f64
-            }
-        };
+        // Bases and bounds are read as signed one- or two-byte integers.
         if b.diff == 0 {
             return Ok(vec![
                 if b.flags == 0 {
-                    Some(meters(b.base))
+                    Some(b.base as i16)
                 } else {
                     None
                 };
@@ -309,7 +489,7 @@ impl Level {
                 if v as i32 >= limit {
                     None
                 } else {
-                    Some(meters((v as i32 + b.base).clamp(self.min, self.max)))
+                    Some((v as i32 + b.base).clamp(self.min, self.max) as i16)
                 }
             })
             .collect())
@@ -318,7 +498,54 @@ impl Level {
 
 #[cfg(test)]
 mod tests {
-    use super::sample_index;
+    use super::*;
+
+    // Three rows and columns of signed elevations in four blocks, with
+    // shorter last rows and columns. No external chart or image files.
+    fn level() -> Level {
+        Level {
+            part: Part {
+                name: String::new(),
+                size: 0,
+                blocks: Arc::new(vec![]),
+                header: 0,
+            },
+            west: 0.0,
+            north: 2.0,
+            xr: 1.0,
+            yr: 1.0,
+            feet: false,
+            width: 2,
+            height: 2,
+            last_width: 1,
+            last_height: 1,
+            cols: 2,
+            rows: 2,
+            data: 0,
+            end: 0,
+            factor: 0,
+            min: -12,
+            max: 12,
+            blocks: vec![],
+        }
+    }
+
+    fn synthetic(datasets: Vec<Vec<Level>>) -> Terrain {
+        Terrain {
+            datasets,
+            cache: Mutex::new(BlockCache::new()),
+        }
+    }
+
+    fn plane(l: &Level, block: usize, w: usize, h: usize) -> Result<Vec<Option<i16>>> {
+        let x = block % l.cols * l.width;
+        let y = block / l.cols * l.height;
+        Ok((0..w * h)
+            .map(|i| Some(4 + 4 * (x + i % w) as i16 - 8 * (y + i / w) as i16))
+            .collect())
+    }
+
+    const BOX: Bounds = [0.0, 0.0, 2.0, 2.0];
 
     #[test]
     fn nearest_sample_crosses_block_boundaries_without_gaps() {
@@ -328,5 +555,142 @@ mod tests {
         assert_eq!(sample_index(18.0, 8, 3, 3), Some((2, 2)));
         assert_eq!(sample_index(18.5, 8, 3, 3), None);
         assert_eq!(sample_index(-0.1, 8, 3, 3), None);
+        assert_eq!(sample_index(8.0, 8, 1, 9), Some((0, 8)));
+        assert!(Axis::at(2.1, 2, 2, 1, true).is_none());
+        assert!(Axis::at(f64::NAN, 2, 2, 1, true).is_none());
+    }
+
+    #[test]
+    fn grid_compatibility_and_bilinear_interpolation_across_four_blocks() {
+        let t = synthetic(vec![vec![level()]]);
+        let old = t.read_grid("a", BOX, 49, plane).unwrap();
+        assert!(old.get("source_spacing_m").is_none());
+        assert_eq!(old["elevations_m"][36 * 49 + 36], -4.0);
+        for size in [65, 129] {
+            let g = t
+                .read_grid("a", BOX, size, |_, _, _, _| panic!("uncached"))
+                .unwrap();
+            assert_eq!(g["width"], size);
+            assert_eq!(g["height"], size);
+            assert_eq!(g["available"], size * size);
+            assert_eq!(g["blocks"], 4);
+            let i = (size - 1) * 3 / 4;
+            assert_eq!(g["elevations_m"][i * size + i], -2.0);
+            assert_eq!(g["elevations_m"][0], 4.0);
+            assert_eq!(g["elevations_m"][size * size - 1], -4.0);
+        }
+        let feet = synthetic(vec![vec![Level {
+            feet: true,
+            ..level()
+        }]]);
+        let g = feet.read_grid("b", BOX, 65, plane).unwrap();
+        assert_eq!(g["elevations_m"][48 * 65 + 48], -0.6);
+        for size in [0, 1, 48, 64, 128, 130, usize::MAX] {
+            assert!(t.read_grid("a", BOX, size, plane).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_data_is_never_bridged_or_needed_at_zero_weight() {
+        let t = synthetic(vec![vec![level()]]);
+        let g = t
+            .read_grid("a", BOX, 65, |l, b, w, h| {
+                if b == 3 {
+                    return Ok(vec![None]);
+                }
+                plane(l, b, w, h)
+            })
+            .unwrap();
+        assert_eq!(g["available"], 65 * 65 - 32 * 32);
+        assert!(g["elevations_m"][48 * 65 + 48].is_null());
+        assert!(g["elevations_m"][64 * 65 + 64].is_null());
+        assert_eq!(g["elevations_m"][32 * 65 + 32], 0.0);
+        assert_eq!(g["elevations_m"][32 * 65 + 48], 2.0);
+        let empty = t
+            .read_grid("a", [10.0, 10.0, 11.0, 11.0], 129, plane)
+            .unwrap();
+        assert_eq!(empty["available"], 0);
+        assert_eq!(empty["blocks"], 0);
+        assert!(empty["source_spacing_m"].is_null());
+    }
+
+    #[test]
+    fn adjacent_tiles_agree_at_every_shared_sample() {
+        let t = synthetic(vec![vec![level()]]);
+        let left = t.read_grid("a", [0.0, 0.0, 0.91, 2.0], 65, plane).unwrap();
+        let right = t
+            .read_grid("a", [0.91, 0.0, 1.82, 2.0], 129, plane)
+            .unwrap();
+        for j in 0..65 {
+            assert_eq!(
+                left["elevations_m"][j * 65 + 64],
+                right["elevations_m"][2 * j * 129]
+            );
+        }
+    }
+
+    #[test]
+    fn native_spacing_uses_contributors_and_cache_separates_levels() {
+        let fine = Level {
+            xr: 0.02,
+            yr: 0.02,
+            width: 64,
+            height: 64,
+            ..level()
+        };
+        let coarse = Level {
+            xr: 0.04,
+            yr: 0.04,
+            width: 64,
+            height: 64,
+            ..level()
+        };
+        let t = synthetic(vec![vec![fine, coarse], vec![level()]]);
+        let grid = |size| {
+            t.read_grid("a", BOX, size, |l, _, w, h| {
+                Ok(vec![Some((l.xr * 100.0).round() as i16); w * h])
+            })
+            .unwrap()
+        };
+        let g = grid(65);
+        assert_eq!(g["elevations_m"][0], 4.0);
+        assert_eq!(g["source_spacing_m"][1], 0.04 * 111320.0);
+        let g = grid(129);
+        assert_eq!(g["elevations_m"][0], 2.0);
+        assert_eq!(g["elevations_m"][128], 100.0);
+        assert_eq!(g["source_spacing_m"][1], 111320.0);
+        let dx = g["source_spacing_m"][0].as_f64().unwrap();
+        assert!((dx - 111320.0 * 1.0_f64.to_radians().cos()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn warm_blocks_count_against_request_and_memory_limits() {
+        let mut cache = BlockCache::new();
+        let big: Samples = vec![Some(-2); 512 * 512].into();
+        for n in 0..20 {
+            cache.insert((0, 0, n), big.clone());
+        }
+        assert!(cache.bytes <= CACHE_BYTES);
+        assert!(cache.items.peek(&(0, 0, 0)).is_none());
+        assert!(cache.items.peek(&(0, 0, 19)).is_some());
+        for n in 0..CACHE_BLOCKS + 1 {
+            cache.insert((0, 0, n), vec![None].into());
+        }
+        assert_eq!(cache.items.len(), CACHE_BLOCKS);
+        assert_eq!(
+            cache.bytes,
+            CACHE_BLOCKS * std::mem::size_of::<Option<i16>>()
+        );
+        let cache = Mutex::new(cache);
+        let mut request = GridBlocks {
+            cache: &cache,
+            loaded: HashMap::new(),
+        };
+        for n in 1..=MAX_REQUEST_BLOCKS {
+            request.get((0, 0, n), || panic!("uncached")).unwrap();
+        }
+        assert!(request
+            .get((0, 0, MAX_REQUEST_BLOCKS + 1), || panic!("uncached"))
+            .is_err());
     }
 }

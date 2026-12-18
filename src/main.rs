@@ -100,6 +100,7 @@ struct Query {
     tile: Option<String>,
     image: Option<String>,
     thumbnail: Option<String>,
+    size: Option<String>,
 }
 fn parse_bbox(s: &str) -> Result<Bounds> {
     let v = s
@@ -171,6 +172,41 @@ fn error(status: StatusCode, msg: &str) -> Response {
         false,
     )
 }
+fn script(path: &str) -> Option<&'static [u8]> {
+    macro_rules! assets {
+        ($($name:literal),+ $(,)?) => {
+            match path {
+                $(concat!("/", $name) => Some(include_bytes!(concat!("../web/", $name))),)+
+                _ => None,
+            }
+        };
+    }
+    assets!(
+        "app.js",
+        "i18n.js",
+        "shell.js",
+        "features.js",
+        "view.js",
+        "gestures.js",
+        "photos.js",
+        "routing.js",
+        "terrain.js",
+        "terrain-grid.js",
+        "relief.js",
+        "marks.js",
+        "vendor/three.module.min.js",
+        "vendor/three.core.min.js",
+    )
+}
+fn grid_size(value: Option<&str>) -> Result<usize> {
+    match value {
+        None | Some("49") => Ok(49),
+        Some("65") => Ok(65),
+        Some("129") => Ok(129),
+        _ => anyhow::bail!("Invalid terrain grid size"),
+    }
+}
+
 async fn handle(
     State(app): State<App>,
     method: Method,
@@ -198,46 +234,12 @@ async fn handle(
                 gzip,
             )
         }
-        "/app.js" => {
-            return response(
-                StatusCode::OK,
-                include_bytes!("../web/app.js").to_vec(),
-                "text/javascript; charset=utf-8",
-                gzip,
-            )
-        }
-        "/features.js" => {
-            return response(
-                StatusCode::OK,
-                include_bytes!("../web/features.js").to_vec(),
-                "text/javascript; charset=utf-8",
-                gzip,
-            )
-        }
-        "/view.js" => {
-            return response(
-                StatusCode::OK,
-                include_bytes!("../web/view.js").to_vec(),
-                "text/javascript; charset=utf-8",
-                gzip,
-            )
-        }
-        "/photos.js" => {
-            return response(StatusCode::OK, include_bytes!("../web/photos.js").to_vec(), "text/javascript; charset=utf-8", gzip)
-        }
         "/style.css" => {
-            return response(
-                StatusCode::OK,
-                include_bytes!("../web/style.css").to_vec(),
-                "text/css; charset=utf-8",
-                gzip,
-            )
+            return response(StatusCode::OK, include_bytes!("../web/style.css").to_vec(), "text/css; charset=utf-8", gzip)
         }
-        "/terrain.js" => {
-            return response(StatusCode::OK, include_bytes!("../web/terrain.js").to_vec(), "text/javascript; charset=utf-8", gzip)
-        }
-        "/routing.js" => {
-            return response(StatusCode::OK, include_bytes!("../web/routing.js").to_vec(), "text/javascript; charset=utf-8", gzip)
+        // Keep the embedded asset allowlist explicit. No filesystem paths from requests.
+        path if script(path).is_some() => {
+            return response(StatusCode::OK, script(path).unwrap().to_vec(), "text/javascript; charset=utf-8", gzip)
         }
         "/api/build-status" => {
             return response(StatusCode::OK, json!({"search": app.search_building.load(Ordering::Relaxed), "overview": app.overview_building.load(Ordering::Relaxed)}).to_string().into_bytes(), "application/json; charset=utf-8", false)
@@ -299,6 +301,10 @@ async fn handle(
     if uri.path() == "/api/photos" || uri.path() == "/api/photo" || uri.path() == "/api/terrain" {
         let terrain = uri.path() == "/api/terrain";
         let listing = uri.path() != "/api/photo";
+        let size = match grid_size(q.size.as_deref()) {
+            Ok(size) => size,
+            Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
         let validated = (|| -> Result<_> {
             let bbox = if listing {
                 Some(parse_bbox(q.bbox.as_deref().context("Missing bbox")?)?)
@@ -346,7 +352,13 @@ async fn handle(
         let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let _permit = permit;
             let chart = catalog.entries[index].chart.as_ref().context("Chart unavailable")?;
-            if terrain { return Ok(serde_json::to_vec(&terrain::Terrain::get(chart)?.grid(chart, bbox.unwrap())?)?); }
+            if terrain {
+                let terrain = terrain::Terrain::get(chart)?;
+                let bounds = bbox.context("Missing terrain bounds")?;
+                let data = if size == 49 { terrain.grid(chart, bounds)? }
+                    else { terrain.grid_sized(chart, bounds, size)? };
+                return Ok(serde_json::to_vec(&data)?);
+            }
             let media = media::Media::get(chart)?;
             if let Some(b) = bbox {
                 let found: Vec<_> = media.photos.iter().filter(|p| contains(b, [p.coordinates[0], p.coordinates[1], p.coordinates[0], p.coordinates[1]])).collect();

@@ -57,3 +57,31 @@ decoder from GPXSee (`demfile.cpp`, `jls.cpp`, `jls.h`), Copyright (C) Martin TÅ
 and contributors, GPL-3.0. Source: https://github.com/tumic0/GPXSee/tree/master/src/map/IMG.
 The project remains GPL-3.0-only; chart content retains its own rights.
 
+## Three.js
+
+The viewer includes the unmodified ES modules `three.core.min.js` and
+`three.module.min.js` from [Three.js 0.180.0](https://github.com/mrdoob/three.js/tree/r180).
+Both are served locally. The upstream license is also in `web/vendor/three.LICENSE.txt`.
+
+The MIT License
+
+Copyright Â© 2010-2025 three.js authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+

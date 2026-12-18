@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
 const {chromium}=require('playwright');
+const {serveAsset}=require('./assets.cjs');
 const root=path.resolve(__dirname,'..');
 const polygon=(type,coords)=>({kind:'polygon',type,coords,tile:'MTEST'});
 const point=(type,coords,extra={})=>({kind:'point',type,coords:[coords],tile:'MTEST',...extra});
@@ -44,9 +45,7 @@ const server=http.createServer((req,res)=>{
  if(url.pathname==='/api/photos'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({chart_id:'test',photos:[{tile:'VTEST',image:0,label:'Synthetic harbour',coordinates:[18.075,59.09],perspective:false},{tile:'VTEST',image:1,label:'Synthetic harbour',coordinates:[18.0751,59.09],perspective:true}],in_view:2,total:2}));return}
  if(url.pathname==='/api/photo'){res.setHeader('Content-Type','image/png');res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=','base64'));return}
  if(url.pathname==='/api/terrain'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({available:0}));return}
- const file={'/':'index.html','/app.js':'app.js','/features.js':'features.js','/view.js':'view.js','/photos.js':'photos.js','/terrain.js':'terrain.js','/routing.js':'routing.js','/style.css':'style.css'}[url.pathname];
- if(!file){res.writeHead(404);res.end();return}
- res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(fs.readFileSync(path.join(root,'web',file)));
+ serveAsset(url.pathname,res);
 });
 (async()=>{
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -81,6 +80,7 @@ const server=http.createServer((req,res)=>{
   });
   assert.equal(narrowCheck.small,true,'a narrow passage opens with a small margin and fine grid');
   assert.equal(narrowCheck.large,false,'a large margin still closes the same passage');
+  await page.locator('#route-tab').click();
   await page.locator('#route-start').click();
   async function clickChart(point){const [x,y]=await page.evaluate(p=>screen(p),point);const rect=await page.locator('canvas').boundingBox();await page.mouse.click(rect.x+x,rect.y+y)}
   await clickChart([18.03,59.045]);
@@ -172,6 +172,7 @@ const server=http.createServer((req,res)=>{
   assert.match(await page.locator('#photo-caption').innerText(),/Perspective.*2 of 2/);
   await page.locator('#photo-zoom').click();assert.match(await page.locator('#photo-image').getAttribute('class'),/photo-zoomed/);
   await page.keyboard.press('Escape');assert.equal(await page.locator('#photo-dialog').isVisible(),false);
+  await page.locator('#photos-tab').click();
   await page.locator('#show-photos').uncheck();assert.equal(await page.locator('.photo-marker').count(),0);
   await page.locator('#show-photos').check();await page.locator('.photo-marker').first().waitFor();
   const tip=page.locator('#tooltip');
@@ -183,6 +184,7 @@ const server=http.createServer((req,res)=>{
   assert.match(await tip.innerText(),/Line · Type 0x10402/);
   const pipelinePosition=await tip.innerText();assert.match(pipelinePosition,/18.05000° E/,'line tooltip uses the selected segment, not the first vertex');
   assert.match(await hover([18.075,59.02]),/Restricted area/);
+  await page.locator('#layers-tab').click();
   await page.locator('[data-layer="speedAreas"]').click();await page.locator('#speed-accept').click();
   assert.match(await hover([18.075,59.02]),/Speed limit area\nFARTBEGRÄNSNING,8 KNOP/);
   assert.match(await hover([18.02,59.015]),/Speed limit area\nMAX 7 KN 15\/5 - 31\/8/);

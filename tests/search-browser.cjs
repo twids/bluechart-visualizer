@@ -3,10 +3,8 @@
 'use strict';
 const assert=require('node:assert/strict');
 const http=require('node:http');
-const fs=require('node:fs');
-const path=require('node:path');
+const {serveAsset}=require('./assets.cjs');
 const {chromium}=require('playwright');
-const assets=path.resolve(__dirname,'../web');
 const searches=[];
 const imageRequests=[];
 const metadata={coverage_bbox:[10,50,30,70],coverage_bounds:[10,50,30,70],initial_bbox:[17,58,18,59],limitations:[],warnings:[]};
@@ -30,9 +28,7 @@ const server=http.createServer((req,res)=>{
  if(url.pathname==='/api/photos')return json({chart_id:'base',photos:[],in_view:0,total:0});
  if(url.pathname==='/api/photo'){imageRequests.push({chart:url.searchParams.get('chart'),image:url.searchParams.get('image')});res.writeHead(200,{'Content-Type':'image/png'});return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/nCEAAAAASUVORK5CYII=','base64'))}
  if(url.pathname==='/api/terrain')return json({available:0});
- const file={'/':'index.html','/app.js':'app.js','/features.js':'features.js','/view.js':'view.js','/photos.js':'photos.js','/terrain.js':'terrain.js','/routing.js':'routing.js','/style.css':'style.css'}[url.pathname];
- if(!file){res.writeHead(404);return res.end()}
- res.writeHead(200,{'Content-Type':file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html'});res.end(fs.readFileSync(path.join(assets,file)));
+ serveAsset(url.pathname,res);
 });
 (async()=>{
  let browser;
