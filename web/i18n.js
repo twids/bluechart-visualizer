@@ -229,6 +229,24 @@ const ChartI18n = (() => {
     'Reset view': 'Återställ vyn',
     'Fit chart coverage': 'Visa hela sjökortet',
     'Show my location': 'Visa min position',
+    'Follow my boat': 'Följ min båt',
+    'Boat tracking': 'Båtens position',
+    'Position accuracy': 'Positionens noggrannhet',
+    'Speed': 'Fart',
+    'Course': 'Kurs',
+    'Speed over ground': 'Fart över grund',
+    'Course over ground': 'Kurs över grund',
+    'Following': 'Följer',
+    'Follow boat': 'Följ båten',
+    'Pause following': 'Pausa följläget',
+    'Map orientation': 'Kartans riktning',
+    'North up': 'Norr upp',
+    'Course up': 'Kurs upp',
+    'Dismiss': 'Stäng',
+    'Low accuracy. Waiting for a better position.': 'Låg noggrannhet. Väntar på en säkrare position.',
+    'Your position is outside this chart.': 'Din position är utanför sjökortet.',
+    'Waiting for a reliable course in motion.': 'Kursen visas när båten rör sig tillräckligt.',
+    'Position out of date. Waiting for a new fix.': 'Positionen är för gammal. Väntar på en ny mätning.',
     'Your location': 'Din position',
     'Reset north': 'Visa norr uppåt',
     'Chart perspective': 'Sjökortsvy',
@@ -313,7 +331,7 @@ const ChartI18n = (() => {
     'Failed to fetch': 'Kunde inte hämta data',
 
     // Position, search and photographs.
-    'Stop showing my location': 'Dölj min position',
+    'Stop showing my location': 'Stäng av positionering',
     'Finding your location…': 'Söker din position…',
     'Location requires a secure connection (HTTPS or localhost) and browser support.':
       'Positionering kräver en säker anslutning (HTTPS eller localhost) och stöd i webbläsaren.',
@@ -625,7 +643,6 @@ const ChartI18n = (() => {
     [/^Detail level (\d+) \/ 24$/, 'Detaljnivå $1 / 24'],
     [/^Depth area \(blue band ([1-5])\)$/, 'Djupområde (blått intervall $1)'],
     [/^(\d+) degrees$/, (_, n) => n + (n === '1' ? ' grad' : ' grader')],
-    [/^Your location · accuracy approximately (\d+) m$/, 'Din position · noggrannhet cirka $1 m'],
     [/^(Chart DEM|Partial DEM · gaps on chart plane) · ~(\d+) m source spacing$/,
       (_, name, spacing) => sv[name] + ' · cirka ' + spacing + ' m mellan mätpunkterna'],
     [/^(Point|Line|Area|Feature) · Type (0x[\da-f]+)$/, (_, kind, type) => sv[kind] + ' · Typ ' + type],
@@ -643,6 +660,7 @@ const ChartI18n = (() => {
     [/^📷 (\d+) aerial photos? · (overhead|perspective|overhead & perspective)$/, (_, n, kind) =>
       '📷 ' + n + (n === '1' ? ' flygbild · ' : ' flygbilder · ') +
       (kind === 'overhead' ? 'lodbild' : kind === 'perspective' ? 'snedbild' : 'lod- och snedbilder')],
+    [/^Your location · accuracy approximately (\d+) m$/, 'Din position · noggrannhet cirka $1 m'],
     [/^(-?\d+\.\d+) m · shallowest nearby sounding$/, (_, value) => decimal(value) + ' m · grundaste djupsiffra i närheten'],
     [/^(\d+) chart soundings? within 50 m; not the minimum depth along the route\.$/, (_, n) =>
       n + (n === '1' ? ' djupsiffra' : ' djupsiffror') + ' inom 50 m. Visar inte minsta djup längs rutten.'],

@@ -9,6 +9,10 @@ const project=([lon,lat])=>[lon,180/Math.PI*Math.log(Math.tan(Math.PI/4+lat*Math
 const unproject=([x,y])=>[x,360/Math.PI*Math.atan(Math.exp(y*Math.PI/180))-90];
 let width=canvas.clientWidth||1,height=canvas.clientHeight||1,center=project([0,0]),scale=1,meta=null,features=[],speedAreas=[],experimentalSpeedAreas=[],timer,controller,sequence=0,drag=null;
 let routePoints=[],routeResult=null,routePicking=false,routeMode='',routeRequest=0,routeController=null,routeReverse=false,contextPoint=null,depthRequest=0,depthController=null,depthTimer=null;
+let boat=null;
+// Flag automatic camera centres without keeping any positions alive. A
+// resize or late chart refresh after stopping GPS must not publish the fix.
+const gpsCenters=new WeakSet();
 // Keep unrelated query parameters intact when sharing a view.
 function readUrlView(){
  const p=new URLSearchParams(location.search),names=['lon','lat','scale'];
@@ -18,7 +22,8 @@ function readUrlView(){
  return {center:project([lon,lat]),scale:zoom,pitch:tilt,yaw:rotation,perspective:p.get('view')==='3d'};
 }
 function writeUrlView(){
- if(!viewReady||!meta)return;
+ // Do not put a live position or movement history into a shared link.
+ if(!viewReady||!meta||boat?.active||gpsCenters.has(center))return;
  const url=new URL(location.href),[lon,lat]=unproject(center);
  url.searchParams.set('lon',String(lon));url.searchParams.set('lat',String(lat));url.searchParams.set('scale',String(scale));
  url.searchParams.set('chart',selectedChart);url.searchParams.set('view',perspective?'3d':'2d');
@@ -56,11 +61,11 @@ const placePanel=PlacePanel.create({shell,screen,go:item=>chooseResult(-1,item),
  hideMarker(){searchPlace=null;positionSearchMarker()},
  chartName:id=>catalog.find(c=>c.id===id)?.title||'',
  currentChart:()=>visibleChart||selectedChart,
- cancelPlot(){pausePlot();measure.finish();profile.close();$('route-context').hidden=true;}
+ cancelPlot(){boat.pause();pausePlot();measure.finish();profile.close();$('route-context').hidden=true;}
 });
 const profile=ChartProfile.create({
  terrain:terrainLayer,screen,
- onOpen(){flight.stop();pausePlot();shell.onMap();placePanel.close();placePanel.cancel();measure.finish();$('tooltip').hidden=true},
+ onOpen(){boat.pause();flight.stop();pausePlot();shell.onMap();placePanel.close();placePanel.cancel();measure.finish();$('tooltip').hidden=true},
  locate(point){
   // Keep the focus in the unobstructed part of the map above the graph.
   const y=($('profile').getBoundingClientRect().top-canvas.getBoundingClientRect().top)/2;
@@ -71,11 +76,11 @@ const profile=ChartProfile.create({
 });
 const measure=ChartMeasure.create({
  shell,project,redraw:()=>draw(),
- onStart(){pausePlot();placePanel.close();placePanel.cancel();profile.close();$('tooltip').hidden=true;$('route-context').hidden=true}
+ onStart(){boat.pause();pausePlot();placePanel.close();placePanel.cancel();profile.close();$('tooltip').hidden=true;$('route-context').hidden=true}
 });
 const compare=ChartCompare.create({
  shell,clientId,project,sort:sortAreas,redraw:()=>draw(),
- open2D(){placePanel.close();placePanel.cancel();measure.finish();profile.close();perspective=false;setPerspective()}
+ open2D(){boat.pause();placePanel.close();placePanel.cancel();measure.finish();profile.close();perspective=false;setPerspective()}
 });
 const imagery=ChartImagery.create({
  redraw:()=>draw(),project,
@@ -90,7 +95,10 @@ const ahead=ChartAhead.create({
 const flight=ChartFlight.create({
  camera,project,
  onEnter(){
+  // Never confuse the simulated route marker with a live vessel.
+  if(boat.active)boat.stop();
   const initial={center:[...center],scale,pitch,yaw,perspective,tilt:$('pitch').value,terrain:terrainLayer.state()};
+  if(gpsCenters.has(center))gpsCenters.add(initial.center);
   pausePlot();shell.onMap();profile.close();placePanel.close();placePanel.cancel();measure.finish();compare.stop();
   $('view-settings').hidden=true;$('view-options').setAttribute('aria-expanded','false');
   terrainLayer.configure({...initial.terrain,view:'surface',relief:true});
@@ -114,37 +122,41 @@ function positionSearchMarker(){
  const [x,y]=screen(searchPlace.coordinates);searchMarker.hidden=!Number.isFinite(x+y)||x<0||x>width||y<0||y>height;
  searchMarker.style.left=`${x}px`;searchMarker.style.top=`${y}px`;
 }
-let locationWatch=null,locationPosition=null,locationGeneration=0;
-function positionLocationMarker(){
- const marker=$('location-marker');if(!locationPosition){marker.hidden=true;return}
- const [x,y]=screen(locationPosition);marker.hidden=!Number.isFinite(x)||!Number.isFinite(y)||x<0||x>width||y<0||y>height;
- marker.style.left=`${x}px`;marker.style.top=`${y}px`;
-}
-function stopLocation(message=''){
- ++locationGeneration;if(locationWatch!==null)navigator.geolocation.clearWatch(locationWatch);
- locationWatch=null;locationPosition=null;positionLocationMarker();$('locate').setAttribute('aria-pressed','false');
- uiAttr('locate','title','Show my location');uiAttr('locate','aria-label','Show my location');
- uiText($('location-status'),message);$('location-status').hidden=!message;
-}
-$('locate').onclick=()=>{
- if(locationWatch!==null){stopLocation();return}
- if(!window.isSecureContext||!navigator.geolocation){stopLocation('Location requires a secure connection (HTTPS or localhost) and browser support.');return}
- const generation=++locationGeneration;let first=true;
- $('locate').setAttribute('aria-pressed','true');uiAttr('locate','title','Stop showing my location');uiAttr('locate','aria-label','Stop showing my location');
- uiText($('location-status'),'Finding your location…');$('location-status').hidden=false;
- locationWatch=navigator.geolocation.watchPosition(position=>{
-  if(generation!==locationGeneration)return;
-  const {longitude,latitude,accuracy}=position.coords;
-  if(!Number.isFinite(longitude)||!Number.isFinite(latitude)||Math.abs(latitude)>=85)return;
-  locationPosition=[longitude,latitude];
-  uiText($('location-status'),`Your location · accuracy approximately ${Math.round(accuracy)} m`);
-  if(first){first=false;center=project(locationPosition);scale=Math.max(scale,20000);viewReady=true;draw();schedule(0)}else positionLocationMarker();
- },error=>{
-  if(generation!==locationGeneration)return;
-  if(error.code===1)stopLocation('Location access denied. Allow location in your browser settings to try again.');
-  else{uiText($('location-status'),error.code===3?'Location request timed out; still trying…':'Location unavailable; still trying…')}
- },{enableHighAccuracy:true,timeout:15000,maximumAge:10000});
-};
+// GPS fixes stay in the current tab. Map reads use the normal viewport API.
+// Repaint the position on each fix, but only fetch a new map when the
+// accumulated change matters. Small turns must not constantly restart DEM.
+let chartRead=null,chartReadTime=0,boatTimer;
+boat=ChartBoat.create({
+ camera,project,coverage:()=>meta?.coverage_bbox,
+ beforeFollow(){
+  flight.stop(false);profile.close();measure.finish();placePanel.cancel();placePanel.close();
+  pausePlot();compare.stop();shell.onMap();$('route-context').hidden=true;
+  if(!$('route-info').hidden)collapseRoute(true);
+ },
+ apply(next,zoom,angle,full,delay){
+  center=[...next];gpsCenters.add(center);scale=zoom;yaw=angle;viewReady=true;
+  if(delay)preview();else draw(full);
+ },
+ refresh(force,delay){
+  if(!meta)return;
+  clearTimeout(boatTimer);
+  if(!force&&chartRead){
+   const elapsed=performance.now()-chartReadTime;
+   const shift=Math.hypot(center[0]-chartRead.center[0],center[1]-chartRead.center[1])*scale;
+   const rotation=Math.abs(ChartBoat.turn(chartRead.yaw,yaw));
+   if(shift<1&&rotation<.005)return;
+   const size=Math.min(width,height);
+   const interval=shift>=size*.2||rotation>=.25?0:shift>=Math.max(5,size*.018)||rotation>=.045?750:4000;
+   if(elapsed<interval){
+    // Keep the current read alive. A last fix still gets a final chart
+    // refresh even when the phone stops reporting after coming to rest.
+    boatTimer=setTimeout(()=>{if(boat.locked&&!document.hidden)schedule(0)},interval-elapsed);
+    return;
+   }
+  }
+  schedule(delay);
+ }
+});
 function hideSuggestions(){ $('search-suggestions').hidden=true;searchInput.setAttribute('aria-expanded','false');searchInput.removeAttribute('aria-activedescendant');searchActive=-1 }
 function closeResults(){ $('search-panel').hidden=true;$('chart-settings').hidden=false;searchMode='instant' }
 function dismissResults(){hideSuggestions();searchResults=[];searchActive=-1;searchList.replaceChildren();searchList.hidden=true;searchInput.setAttribute('aria-expanded','false');searchInput.removeAttribute('aria-activedescendant')}
@@ -298,7 +310,7 @@ function viewport(){
 }
 function detailBits(){return Math.max(11,Math.min(24,Math.round(Math.log2(scale)+10)))}
 function fitBounds(b){
- if(!meta)return;const rect=canvas.getBoundingClientRect();width=rect.width;height=rect.height;resizeCanvas();
+ if(!meta)return;boat.pause();const rect=canvas.getBoundingClientRect();width=rect.width;height=rect.height;resizeCanvas();
  const a=project(b.slice(0,2)),z=project(b.slice(2));center=[(a[0]+z[0])/2,(a[1]+z[1])/2];
  const flatScale=Math.min(width/(z[0]-a[0]),height/(z[1]-a[1]))*.90;
  scale=flatScale;
@@ -438,6 +450,7 @@ function drawPreview(){
  ctx.drawImage(rendered.canvas,x,y,rendered.width*k,rendered.height*k);
  uiText($('detail'),`Detail level ${detailBits()} / 24`);
 }
+let inspection=null;
 function draw(full=true){
  if(full&&frame!==null){cancelAnimationFrame(frame);frame=null}
  const moving=!full||flight.playing;
@@ -448,12 +461,15 @@ function draw(full=true){
  $('bearing').textContent=Math.round(heading)%360?(Math.round(heading)%360)+'°':'N';
  photoLayer.draw();placePanel.draw();profile.position();flight.place();
  positionSearchMarker();
- positionLocationMarker();
+ boat?.draw();
  if(!full&&!compare.active&&rendered&&pitch===0&&yaw===0)return drawPreview();
- const ratio=canvasRatio();ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,width,height);ctx.fillStyle=darkMap()?'#142d3c':'#e5eff0';ctx.fillRect(0,0,width,height);hits.clear();$('tooltip').hidden=true;
+ const ratio=canvasRatio();ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,width,height);ctx.fillStyle=darkMap()?'#142d3c':'#e5eff0';ctx.fillRect(0,0,width,height);hits.clear();
  compare.draw(ctx,width,height,
   atCentre=>drawVectors(features,areas(),speedAreas,experimentalSpeedAreas,hits,true,atCentre,moving),
   (second,index,atCentre)=>drawVectors(second.features,second.polygons,second.speedAreas,second.experimentalSpeedAreas,index,false,atCentre,moving));
+ // Relief and imagery can finish loading while the pointer is stationary.
+ if(!$('tooltip').hidden&&inspection?.camera===camera())inspectAt(inspection.x,inspection.y);
+ else $('tooltip').hidden=true;
  if(routeResult){
   const paths=camera().paths(routeResult.coords.map(project));ctx.save();ctx.lineWidth=5;ctx.strokeStyle='#fff';ctx.setLineDash(routeResult.reference?[7,7]:[]);ctx.beginPath();for(const points of paths)points.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();ctx.lineWidth=2.5;ctx.strokeStyle='#dc6731';ctx.stroke();ctx.restore();
  }
@@ -482,7 +498,7 @@ function setLoading(active,reading=active){
  if(loading.hidden===active)loading.hidden=!active;
  if(canvas.getAttribute('aria-busy')!==String(active))canvas.setAttribute('aria-busy',String(active));
 }
-function pending(reading=false){ahead.cancel();imagery.cancel();compare.cancel();terrainLayer.cancel();++sequence;if(controller)controller.abort();hits.clear();$('tooltip').hidden=true;$('speed-here').hidden=true;setLoading(true,reading)}
+function pending(reading=false){clearTimeout(boatTimer);ahead.cancel();imagery.cancel();compare.cancel();terrainLayer.cancel();++sequence;if(controller)controller.abort();hits.clear();$('tooltip').hidden=true;$('speed-here').hidden=true;setLoading(true,reading)}
 let overviewPoll=null;
 function waitForOverview(chartId){
  if(overviewPoll)return;
@@ -510,7 +526,9 @@ async function speedDetail(chart,bounds,bits,request,signal){
  return found;
 }
 async function load(){
+ clearTimeout(boatTimer);
  if(!meta)return;const request=++sequence;if(controller)controller.abort();controller=new AbortController();const bounds=viewport(),bits=detailBits();setLoading(true);
+ chartRead=camera();chartReadTime=performance.now();
  try{const response=await fetch(`/api/features?chart=${encodeURIComponent(selectedChart)}&overlays=${encodeURIComponent([...selectedOverlays].join(','))}&bbox=${bounds.join(',')}&bits=${bits}&fishing=${layers.fishing?1:0}&compact=1&client=${clientId}&generation=${request}`,{signal:controller.signal});const data=await response.json();if(request!==sequence)return;if(!response.ok)throw Error(data.error);
   visibleChart=data.chart_id||'';routeWarning();
   if(routeMode==='manual'&&selectedChart==='auto'&&visibleChart)profile.resolve(visibleChart);
@@ -553,8 +571,9 @@ function schedule(delay=0){
 function zoom(factor,x=width/2,y=height/2,delay=0){
  const before=coord(x,y);
  scale=Math.max(3,Math.min(1400000,scale*factor));
+ if(boat.locked){boat.align(delay);return}
  const after=coord(x,y),a=project(before),b=project(after);
- center[0]+=a[0]-b[0];center[1]+=a[1]-b[1];
+ if(x!==width/2||y!==height/2)center=[center[0]+a[0]-b[0],center[1]+a[1]-b[1]];
  preview();schedule(delay);
 }
 let lastWheel=-Infinity;
@@ -574,6 +593,7 @@ canvas.addEventListener('pointerdown',e=>{if((e.button!==0&&e.button!==2)||e.isP
  measure.hover(null);if(!takeover&&!profile.visible&&e.button===0&&routeMode==='manual'&&!placePanel.picking&&!measure.picking)for(let i=0;i<routePoints.length;i++){const p=screen(routePoints[i]),d=Math.hypot(p[0]-x,p[1]-y);if(Number.isFinite(d)&&d<best){best=d;routeIndex=i;offset=[p[0]-x,p[1]-y]}}
  drag={pointerId:e.pointerId,takeover,right:e.button===2,rotate:e.button===2&&perspective,yaw,pitch,moved:false,x:e.clientX,y:e.clientY,center:[...center],camera:camera(),anchor:camera().ground(x,y),routeIndex,offset,original:routeIndex<0?null:[...routePoints[routeIndex]]};canvas.setPointerCapture(e.pointerId);$('tooltip').hidden=true});
 function inspectAt(x,y){
+ inspection={camera:camera(),x,y};
  const best=hitAt(x,y),tip=$('tooltip');
  // A floating mark and the seabed behind it share a screen pixel at a tilt.
  const sample=best?.f.kind==='point'?terrainLayer.sampleAt(best.f.coords[0]):terrainLayer.pick(x,y);
@@ -606,6 +626,7 @@ function inspectAt(x,y){
 canvas.addEventListener('pointermove',e=>{const r=canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;const p=coord(x,y);$('coords').textContent=`${p[1].toFixed(5)}° N  ${p[0].toFixed(5)}° E`;
  if(drag){if(e.pointerId!==drag.pointerId)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<6)return;e.preventDefault();drag.moved=true;
   if(drag.right&&!drag.rotate)return;
+  boat.pause();
   if(drag.routeIndex>=0){if(routeMode==='manual'&&routePoints[drag.routeIndex]){const target=coord(x+drag.offset[0],y+drag.offset[1]);if(target.every(Number.isFinite)&&Math.abs(target[0])<=180&&Math.abs(target[1])<=85){routePoints[drag.routeIndex]=target;updateManualRoute()}}return}
   pending();clearTimeout(timer);if(drag.rotate){yaw=drag.yaw+dx*.005;pitch=Math.round(Math.max(0,Math.min(60,drag.pitch-dy*.2)));$('pitch').value=String(pitch);$('pitch-value').textContent=`${Math.round(pitch)}°`;uiAttr('pitch','aria-valuetext',`${Math.round(pitch)} degrees`);preview();return}const ground=drag.camera.ground(x,y);center=[drag.center[0]+drag.anchor[0]-ground[0],drag.center[1]+drag.anchor[1]-ground[1]];center[1]=Math.max(-175,Math.min(175,center[1]));preview();return}
  if(measure.picking){if(e.pointerType==='mouse')measure.hover(p);return}
@@ -629,20 +650,28 @@ function endDrag(e){if(!drag||e.pointerId!==drag.pointerId)return;const {moved,r
  if(routeIndex>=0){if(e.type==='pointercancel'&&moved&&routeMode==='manual'&&routePoints[routeIndex]){routePoints[routeIndex]=original;updateManualRoute()}return}
  if(moved){if(!right||dragRotate)schedule(0)}else if(e.type==='pointerup'){const r=canvas.getBoundingClientRect();if(right)showRouteContext(e.clientX-r.left,e.clientY-r.top);else chartClick(e.clientX-r.left,e.clientY-r.top)}}
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
+let followGesture=null;
 ChartGestures.attach(canvas,{
  getCamera:camera,
  onStart(){
   if(drag)endDrag({type:'pointercancel',pointerId:drag.pointerId});
+  boat.hold(true);followGesture=boat.locked?camera():null;
   pending();clearTimeout(timer);$('route-context').hidden=true;
  },
  onChange(view){
   center=view.center;scale=view.scale;yaw=view.yaw;
   preview();
  },
- onEnd:()=>schedule(0)
+ onEnd(){
+  // Pinch zoom keeps the boat centred. A pan or deliberate twist takes control.
+  const pinch=followGesture&&Math.abs(scale/followGesture.scale-1)>.025&&Math.abs(ChartBoat.turn(followGesture.yaw,yaw))<.12;
+  followGesture=null;boat.hold(false);
+  if(pinch&&boat.locked)boat.align();
+  else{boat.pause();schedule(0)}
+ }
 });
 canvas.addEventListener('pointerup',endDrag);canvas.addEventListener('pointercancel',endDrag);canvas.addEventListener('lostpointercapture',endDrag);canvas.addEventListener('pointerleave',()=>{measure.hover(null);$('tooltip').hidden=true});
-canvas.addEventListener('keydown',e=>{const steps={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,1],ArrowDown:[0,-1]};if(steps[e.key]){e.preventDefault();center[0]+=steps[e.key][0]*width/scale*.15;center[1]+=steps[e.key][1]*height/scale*.15;draw();schedule()}else if(e.key==='+'||e.key==='=')zoom(1.5);else if(e.key==='-')zoom(1/1.5);else if(e.key==='Home')fit()});
+canvas.addEventListener('keydown',e=>{const steps={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,1],ArrowDown:[0,-1]};if(steps[e.key]){e.preventDefault();boat.pause();center=[center[0]+steps[e.key][0]*width/scale*.15,center[1]+steps[e.key][1]*height/scale*.15];draw();schedule()}else if(e.key==='+'||e.key==='=')zoom(1.5);else if(e.key==='-')zoom(1/1.5);else if(e.key==='Home')fit()});
 $('zoom-in').onclick=()=>zoom(1.5);$('zoom-out').onclick=()=>zoom(1/1.5);$('reset').onclick=fit;$('coverage').onclick=fitCoverage;$('return').onclick=fitCoverage;
 let visibleChart='',routeChart='',routeNotice='',routeLoading=false;
 const routePanel=RoutePanel.create({restore:restoreTrip,fit:fitTrip,show:()=>shell.select('route')});
@@ -758,7 +787,7 @@ function pausePlot(){
  routeMessage('Plotting paused. Resume in Routes.');
 }
 $('route-resume').onclick=()=>{
- flight.stop();measure.finish();placePanel.cancel();profile.close();shell.onMap();collapseRoute(false);
+ boat.pause();flight.stop();measure.finish();placePanel.cancel();profile.close();shell.onMap();collapseRoute(false);
  routePicking=true;$('route-resume').hidden=true;
  $(routeMode==='manual'?'route-manual':'route-start').setAttribute('aria-pressed','true');
  $('route-finish').disabled=routeMode!=='manual'||routePoints.length<2;
@@ -779,7 +808,7 @@ $('context-pin').onclick=()=>{
 function chooseContextPoint(destination){
  const point=contextPoint;contextPoint=null;$('route-context').hidden=true;if(!point)return;
  const valid=routeMode==='automatic'&&(routePicking||routeResult),oldStart=valid?routePoints[routeReverse?1:0]:null,oldEnd=valid?routePoints[routeReverse?0:1]:null;
- const opposite=destination?oldStart:oldEnd;measure.finish();placePanel.close();placePanel.cancel();shell.onMap();clearRoute();routeMode='automatic';routePicking=true;routeReverse=!destination;
+ const opposite=destination?oldStart:oldEnd;boat.pause();measure.finish();placePanel.close();placePanel.cancel();shell.onMap();clearRoute();routeMode='automatic';routePicking=true;routeReverse=!destination;
  $('route-start').setAttribute('aria-pressed','true');
  if(opposite){routePoints=[opposite];$('route-clear').disabled=false;routeReverse=!destination}
  else routeReverse=destination;
@@ -787,8 +816,8 @@ function chooseContextPoint(destination){
 }
 $('context-start').onclick=()=>chooseContextPoint(false);
 $('context-end').onclick=()=>chooseContextPoint(true);
-$('route-start').onclick=()=>{measure.finish();placePanel.close();placePanel.cancel();shell.onMap();clearRoute();routeMode='automatic';routePicking=true;$('route-start').setAttribute('aria-pressed','true');routeMessage('Select a start point on the chart.');canvas.focus({preventScroll:true})};
-$('route-manual').onclick=()=>{measure.finish();placePanel.close();placePanel.cancel();shell.onMap();clearRoute();routeMode='manual';routePicking=true;$('route-manual').setAttribute('aria-pressed','true');routeMessage('Select the first route point on the chart.');canvas.focus({preventScroll:true})};
+$('route-start').onclick=()=>{boat.pause();measure.finish();placePanel.close();placePanel.cancel();shell.onMap();clearRoute();routeMode='automatic';routePicking=true;$('route-start').setAttribute('aria-pressed','true');routeMessage('Select a start point on the chart.');canvas.focus({preventScroll:true})};
+$('route-manual').onclick=()=>{boat.pause();measure.finish();placePanel.close();placePanel.cancel();shell.onMap();clearRoute();routeMode='manual';routePicking=true;$('route-manual').setAttribute('aria-pressed','true');routeMessage('Select the first route point on the chart.');canvas.focus({preventScroll:true})};
 $('route-finish').onclick=()=>{if(routeMode!=='manual'||routePoints.length<2)return;routePicking=false;$('route-manual').setAttribute('aria-pressed','false');$('route-finish').disabled=true;updateManualRoute()};
 $('route-undo').onclick=()=>{if(routeMode!=='manual'||!routePoints.length)return;routePoints.pop();$('route-clear').disabled=!routePoints.length;$('route-undo').disabled=!routePoints.length;$('route-finish').disabled=!routePicking||routePoints.length<2;updateManualRoute()};
 $('route-clear').onclick=()=>clearRoute();
@@ -886,10 +915,10 @@ function setPerspective(delay=0){
  if(delay)preview();else draw();
  schedule(delay);
 }
-$('view-3d').onclick=()=>{perspective=!perspective;if(!perspective)yaw=0;setPerspective()};
+$('view-3d').onclick=()=>{perspective=!perspective;if(!perspective&&!boat.courseUp)yaw=0;setPerspective()};
 $('view-2d').onclick=()=>{if(perspective){perspective=false;setPerspective()}};
 $('pitch').oninput=()=>setPerspective(60);
-$('north').onclick=()=>{yaw=0;draw();schedule(0)};
+$('north').onclick=()=>{boat.north();yaw=0;if(boat.locked)boat.align();else{draw();schedule(0)}};
 const speedConfirm=$('speed-confirm');let pendingSpeedLayer=null;
 document.querySelectorAll('[data-layer]').forEach(e=>e.onchange=()=>{
  if(e.checked&&(e.dataset.layer==='speedAreas'||e.dataset.layer==='experimentalSpeedAreas')){
@@ -911,6 +940,7 @@ new ResizeObserver(()=>{
  if(changed&&meta&&viewReady)schedule(65);
 }).observe(canvas);
 async function selectChart(id,initial=false){
+ boat.pause();$('locate').disabled=!boat.active;
  suspendRoute();compare.stop();imagery.clear();ahead.clear();
  photoLayer.clear();
  terrainLayer.clear();
@@ -922,7 +952,7 @@ async function selectChart(id,initial=false){
   $('limitations').replaceChildren();for(const text of [...meta.limitations,...meta.warnings]){const li=document.createElement('li');uiText(li,text);$('limitations').append(li)}
   const entry=catalog.find(c=>c.id===id);uiText($('chart-support'),id==='auto'?'Automatically selects one supported base chart for this view.':entry?.status==='partial'?'Partial support — see limitations.':'Chart plane · 2D and 3D perspective');
   for(const overlay of catalog.filter(c=>c.role==='overlay'&&c.companion_of===id&&c.status!=='unreadable')){const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.dataset.overlay=overlay.id;input.onchange=()=>{if(input.checked)selectedOverlays.add(overlay.id);else selectedOverlays.delete(overlay.id);schedule(0)};label.append(input,document.createTextNode(overlay.title));$('chart-overlays').append(label)}
-  searchInput.disabled=false;resumeRoute();
+  searchInput.disabled=false;$('locate').disabled=false;boat.sync();resumeRoute();
   if(initial&&initialUrlView){center=initialUrlView.center;scale=initialUrlView.scale;perspective=initialUrlView.perspective;pitch=perspective?initialUrlView.pitch:0;yaw=initialUrlView.yaw;if(perspective)$('pitch').value=String(pitch);viewReady=true;setPerspective();return}
   const b=meta.coverage_bbox,overlaps=previous&&previous[0]<=b[2]&&previous[2]>=b[0]&&previous[1]<=b[3]&&previous[3]>=b[1];if(!initial&&overlaps){draw();schedule(0)}else fit();
  }catch(e){if(generation!==metadataSequence)return;setLoading(false);if(routeMode)routeWarning('Chart unavailable. Route kept without a new check.');uiText($('status'),'Could not select chart');uiText('source',e.message);}

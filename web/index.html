@@ -16,6 +16,7 @@
   <script src="/terrain.js" defer></script>
   <script src="/routing.js" defer></script>
   <script src="/voyages.js" defer></script>
+  <script src="/boat.js" defer></script>
   <script src="/route-panel.js" defer></script>
   <script src="/places.js" defer></script>
   <script src="/place-panel.js" defer></script>
@@ -210,9 +211,31 @@
       <button id="zoom-out" type="button" class="icon" title="Zoom out" aria-label="Zoom out" data-icon="minus"></button>
       <button id="reset" type="button" class="icon" title="Reset view" aria-label="Reset view" data-icon="home"></button>
       <button id="coverage" type="button" class="icon" title="Fit chart coverage" aria-label="Fit chart coverage" data-icon="fit"></button>
-      <button id="locate" type="button" class="icon" title="Show my location" aria-label="Show my location" aria-pressed="false" data-icon="locate"></button>
+      <button id="locate" type="button" class="icon" title="Follow my boat" aria-label="Follow my boat" aria-controls="boat-panel" aria-pressed="false" data-icon="locate" disabled></button>
     </div>
-    <div id="location-marker" aria-label="Your location" hidden></div><div id="location-status" role="status" aria-live="polite" hidden></div>
+    <div id="location-marker" role="img" aria-label="Your location" hidden>
+      <svg class="boat-hull" viewBox="0 0 42 46" aria-hidden="true">
+        <path d="M21 3C28 11 34 22 34 32L31 41Q21 44 11 41L8 32C8 22 14 11 21 3Z" fill="#1065ce" stroke="#fff" stroke-width="2.8" stroke-linejoin="round"/>
+        <path d="M21 8Q28 19 29 24L21 21 13 24Q14 19 21 8Z" fill="#75cfff"/>
+        <path d="M14 28L21 25 28 28 28 34 14 34Z" fill="white"/>
+      </svg>
+    </div>
+    <section id="boat-panel" aria-label="Boat tracking" hidden>
+      <div id="boat-readings">
+        <div><span class="boat-signal">GPS</span><strong id="boat-accuracy" title="Position accuracy">—</strong></div>
+        <div title="Speed over ground"><span>Speed</span><strong id="boat-speed">—</strong></div>
+        <div title="Course over ground"><span>Course</span><strong id="boat-course">—</strong></div>
+      </div>
+      <button id="location-stop" type="button" class="icon" data-icon="close" title="Stop showing my location" aria-label="Stop showing my location"></button>
+      <p id="location-status" role="status" aria-live="polite" hidden></p>
+      <div id="boat-controls">
+        <button id="boat-follow" type="button" aria-pressed="true" data-icon="locate"><span>Following</span></button>
+        <div class="boat-orientation" role="group" aria-label="Map orientation">
+          <button type="button" id="boat-north" aria-pressed="true">North up</button>
+          <button type="button" id="boat-course-up" aria-pressed="false">Course up</button>
+        </div>
+      </div>
+    </section>
     <button type="button" class="north" id="north" title="Reset north" aria-label="Reset north">
       <svg viewBox="0 0 42 42" aria-hidden="true"><path d="M21 3 30 33 21 28 12 33Z" fill="currentColor"/><path d="M21 3 21 28 12 33Z" fill="#df7554"/></svg>
       <span id="bearing">N</span></button>

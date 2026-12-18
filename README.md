@@ -90,6 +90,32 @@ chart on the right, with a draggable divider. Both sides share the camera.
 Chart inspection follows the divider. Comparison ends when you change the base
 chart or enter 3D. Aerial imagery is hidden during comparison.
 
+### Follow my boat
+
+On a phone, open the viewer over HTTPS and tap the crosshair below the zoom
+buttons. Allow location access and keep the page visible. The viewer follows
+your device in 2D and 3D. **North up** keeps the chart facing north.
+**Course up** rotates the chart to put your direction of travel at the top.
+Pinch to zoom. Drag or rotate the chart to look around, then tap **Follow boat**
+to resume. The crosshair or the close button stops positioning. Starting a
+simulated route preview also stops live positioning.
+
+The panel shows reported accuracy in metres, speed over ground in knots and
+course over ground in degrees clockwise from true north. The symbol follows
+the direction of travel. Phone orientation and bow heading are unknown.
+If the [browser's location service](https://www.w3.org/TR/geolocation/)
+omits speed or course, the viewer can estimate it from recent positions.
+Values marked **≈** require movement beyond both reported error radii.
+At speeds below 0.5 m/s or with no reliable course, a dot replaces the boat.
+Course up keeps the previous orientation while waiting for a new course.
+
+The camera waits for a position within the selected chart's bounds with
+reported accuracy of 100 m or better. Positions expire after 20 seconds.
+The viewer suspends location updates when the page is hidden. It keeps recent
+fixes in memory only and leaves the share URL unchanged while tracking.
+Normal chart requests still send the visible map area to the viewer server.
+This is a technical prototype. Do not rely on it for navigation.
+
 ### Routes
 
 Use **Automatic route** for an experimental two-point line. The calculation uses
@@ -296,6 +322,10 @@ Synthetic tests cover fragmented files, continuation validation, embedded GMP
 headers, signed coordinates, bit boundaries, variable lengths, sounding attributes,
 truncation, cache isolation/budget, query validation and catalog selection with
 synthetic files, including a deliberately invalid extra file.
+
+`node tests/boat-browser.cjs` uses simulated positions in an isolated browser
+to check location permission, follow and pause, zoom, course up, stale readings
+and recovery. `node tests/boat.cjs` checks motion estimates and projection.
 
 Optional smoke checks use `node tests/browser-smoke.cjs` with Playwright and a
 running viewer. For a known view with DEM, set `BLUECHART_URL` to a shared 3D

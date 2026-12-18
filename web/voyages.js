@@ -156,6 +156,6 @@ const ChartVoyages=(()=>{
   }
   return {list,save,remove};
  }
- return {stats,toGPX,fromGPX,library,MAX_POINTS,MAX_BYTES,MAX_NAME,STORAGE_KEY};
+ return {bearing,stats,toGPX,fromGPX,library,MAX_POINTS,MAX_BYTES,MAX_NAME,STORAGE_KEY};
 })();
 if(typeof module==='object'&&module.exports)module.exports=ChartVoyages;

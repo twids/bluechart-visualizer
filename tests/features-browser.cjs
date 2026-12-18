@@ -214,6 +214,9 @@ const server=http.createServer((req,res)=>{
    await settled(()=>page.locator('#pitch').evaluate((el,value)=>{el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}))},String(angle)));
    assert.equal(await page.locator('#pitch-value').innerText(),`${angle}°`);
    assert.match(await hover([18.02,59.07]),/Dangerous rock\nSynthetic rock/);
+   await page.evaluate(()=>draw());
+   assert(await tip.isVisible(),'a background redraw at the same camera keeps the inspector open');
+   assert.match(await tip.innerText(),/Dangerous rock\nSynthetic rock/);
    assert.match(await hover([18.05,59.05]),/Submarine pipeline/);
    assert.match(await tip.innerText(),/18.05000° E/);
    const roundtrip=await page.evaluate(()=>{

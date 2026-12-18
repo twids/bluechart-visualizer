@@ -23,6 +23,7 @@ const FILES: &[(&str, &[u8])] = assets!(
     "photos.js",
     "routing.js",
     "voyages.js",
+    "boat.js",
     "route-panel.js",
     "places.js",
     "place-panel.js",
