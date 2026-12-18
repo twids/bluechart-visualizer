@@ -16,7 +16,9 @@ const vertexShader = `
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);
   }`;
 const fragmentShader = `
-  uniform sampler2D shore;
+  uniform sampler2D shore, aerial;
+  uniform vec4 aerialFrame;
+  uniform float aerialOpacity;
   uniform bool showLand, showWater, night, bottom;
   varying vec2 maskUV;
   varying vec3 slope;
@@ -62,6 +64,14 @@ const fragmentShader = `
         rgb = mix(rgb,deep,smoothstep(12.,86.,depth)*.69);
       }
     }
+    if (!bottom && aerialOpacity>0.) {
+      vec2 uv = aerialFrame.xy + maskUV * aerialFrame.zw;
+      if (all(greaterThanEqual(uv,vec2(0.))) && all(lessThanEqual(uv,vec2(1.)))) {
+        vec4 photo = texture2D(aerial,uv);
+        float shade = land ? mix(1.,light,.7) : 1.;
+        rgb = mix(rgb,photo.rgb*shade*(night ? .48 : 1.),photo.a*aerialOpacity);
+      }
+    }
     gl_FragColor = vec4(rgb,1.);
   }`;
 
@@ -81,7 +91,7 @@ export function createRelief({onLoss, onRestore}) {
   scene.add(sky,sun);
   const marks = ChartMarks.create(THREE,scene);
   const meshes = new Map(), ray = new THREE.Raycaster();
-  let lastCamera=null, settings=null, lastFeatures=null;
+  let lastCamera=null, settings=null, lastFeatures=null, mosaic=null, imagery=null;
   function drop(tile){
     scene.remove(tile.mesh);
     tile.mesh.geometry.dispose();
@@ -92,6 +102,7 @@ export function createRelief({onLoss, onRestore}) {
   function clear(){
     for(const tile of meshes.values())drop(tile);
     marks.clear();
+    imagery?.dispose();imagery=null;mosaic=null;
     lastFeatures=null; lastCamera=null;
   }
   function build(entry,polygons){
@@ -113,9 +124,9 @@ export function createRelief({onLoss, onRestore}) {
         positions[3*k]=(east-west)*u*UNIT;
         positions[3*k+1]=(y-south)*UNIT;
         uv[2*k]=mask.pad+u*mask.span;uv[2*k+1]=mask.pad+v*mask.span;
-        if(i<w-1&&j<h-1&&data[k+w]!=null&&data[k+1]!=null){
-          if(z!=null)faces.push(k,k+w,k+1);
-          if(data[k+w+1]!=null)faces.push(k+1,k+w,k+w+1);
+        // Picking, gap shading and both triangles require the same four samples.
+        if(i<w-1&&j<h-1&&z!=null&&data[k+w]!=null&&data[k+1]!=null&&data[k+w+1]!=null){
+          faces.push(k,k+w,k+1,k+1,k+w,k+w+1);
         }
         if(z===null)continue;
         const side=mask.side(u,v,.85/(w-1));
@@ -129,6 +140,9 @@ export function createRelief({onLoss, onRestore}) {
     geo.setAttribute('uv',new THREE.BufferAttribute(uv,2));
     geo.setAttribute('elevation',new THREE.BufferAttribute(elevation,1));
     const uniforms={shore:{value:texture},bottom:{value:false},night:{value:false},showWater:{value:true},showLand:{value:true}};
+    uniforms.aerial={value:null};
+    uniforms.aerialOpacity={value:0};
+    uniforms.aerialFrame={value:new THREE.Vector4()};
     const material=new THREE.ShaderMaterial({vertexShader,fragmentShader,uniforms,side:THREE.DoubleSide});
     const mesh=new THREE.Mesh(geo,material);
     const tile={key,mesh,grid,mask,texture,rise,floor,west,south,east,north,uniforms};
@@ -141,9 +155,19 @@ export function createRelief({onLoss, onRestore}) {
     uniforms.bottom.value=bottom;
     uniforms.night.value=night;
     uniforms.showLand.value=land;uniforms.showWater.value=water;
+    uniforms.aerial.value=imagery;
+    uniforms.aerialOpacity.value=options.aerial?.opacity||0;
+    if(mosaic){
+      const {mask,west,north,east,south}=tile;
+      const sx=(east-west)/mask.span/mosaic.width,sy=(north-south)/mask.span/mosaic.height;
+      uniforms.aerialFrame.value.set((west-mosaic.west)/mosaic.width-mask.pad*sx,
+        (mosaic.north-north)/mosaic.height-mask.pad*sy,sx,sy);
+    }
     const id=[land,water,bottom,heightScale,depthScale,...adjacent.map(x=>x?.key)].join(':');
     if(tile.shape===id)return;
     const geo=mesh.geometry, pos=geo.attributes.position, array=pos.array;
+    const elevation=geo.attributes.elevation;
+    elevation.array.set(grid.elevations_m);
     for(let i=0;i<rise.length;i++){
       array[i*3+2]=(land?rise[i]*heightScale:0)+(water&&bottom?floor[i]*depthScale:0);
     }
@@ -160,9 +184,11 @@ export function createRelief({onLoss, onRestore}) {
         const a=otherIndex(i>>1),b=otherIndex((i+1)>>1);
         if(other.grid.elevations_m[a]==null||other.grid.elevations_m[b]==null)continue;
         array[k*3+2]=(src[a*3+2]+src[b*3+2])/2;
+        const heights=other.mesh.geometry.attributes.elevation.array;
+        elevation.array[k]=(heights[a]+heights[b])/2;
       }
     }
-    pos.needsUpdate=true;
+    pos.needsUpdate=true;elevation.needsUpdate=true;
     geo.computeVertexNormals();geo.computeBoundingSphere();geo.computeBoundingBox();
     tile.shape=id;
   }
@@ -182,7 +208,7 @@ export function createRelief({onLoss, onRestore}) {
     const i=Math.max(0,Math.min(w-2,Math.floor(x))),j=Math.max(0,Math.min(h-2,Math.floor(y)));
     const k=j*w+i,dx=x-i,dy=y-j,arr=t.mesh.geometry.attributes.position.array;
     const indices=dx+dy<=1?[k,k+1,k+w]:[k+w+1,k+w,k+1];
-    if(indices.some(m=>data[m]==null))return 0;
+    if(data[k]==null||data[k+1]==null||data[k+w]==null||data[k+w+1]==null)return 0;
     const [a,c,d]=indices.map(m=>arr[m*3+2]);
     const z=dx+dy<=1?a+(c-a)*dx+(d-a)*dy:a+(c-a)*(1-dx)+(d-a)*(1-dy);
     return (land?Math.max(0,z):Math.min(0,z))/UNIT;
@@ -191,6 +217,12 @@ export function createRelief({onLoss, onRestore}) {
     const {scale,width,height,center,sin,cos,yawSin,yawCos}=camera;
     if(lastFeatures!==polygons)clear();
     lastFeatures=polygons;lastCamera=camera;settings=options;
+    const image=options.aerial?.image||null;
+    if(mosaic!==image){
+      imagery?.dispose();mosaic=image;
+      imagery=image?new THREE.CanvasTexture(image.canvas):null;
+      if(imagery)imagery.flipY=false;
+    }
     const ratio=Math.min(2,Math.max(1,window.devicePixelRatio||1),Math.sqrt(6000000/(width*height)));
     const sw=Math.max(1,Math.round(width*ratio)),sh=Math.max(1,Math.round(height*ratio));
     if(view.width!==sw||view.height!==sh)renderer.setSize(sw,sh,false);
@@ -235,16 +267,20 @@ export function createRelief({onLoss, onRestore}) {
     const first=ray.intersectObjects(Array.from(meshes.values(),t=>t.mesh),false)[0];
     if(!first)return null;
     const p=[c.center[0]+first.point.x/UNIT,c.center[1]+first.point.y/UNIT];
+    return sampleAt([p[0],TerrainGrid.latitude(p[1])]);
+  }
+  function sampleAt(coord){
+    if(!settings)return null;
+    const p=[coord[0],TerrainGrid.mercator(coord[1])];
     const tile=at(p);
     if(!tile)return null;
     const u=(p[0]-tile.west)/(tile.east-tile.west),v=(tile.north-p[1])/(tile.north-tile.south);
     const land=tile.mask.at(u,v)>180;
     if(land?!settings.land:!settings.water)return null;
-    const coord=[p[0],TerrainGrid.latitude(p[1])];
     const value=TerrainGrid.sample(tile.grid,...coord);
     if(value===null)return null;
     return {coord,value,land,spacing:tile.grid.source_spacing_m};
   }
   function dispose(){clear();marks.dispose();renderer.dispose()}
-  return {render,offset,pick,clear,dispose};
+  return {render,offset,pick,sampleAt,clear,dispose};
 }

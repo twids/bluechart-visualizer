@@ -1,18 +1,25 @@
 # Perspective and Vision format investigation
 
-The viewer has a perspective camera over the existing chart plane. Its **3D view**
-button toggles perspective and exposes a keyboard-accessible tilt control (0–60°).
-North stays up. Soundings, labels, feature inspection, place search, layer toggles,
-dragging and cursor-centred zoom share the camera. Viewport requests include all
-four ground corners. Geometry is clipped before perspective division; the scale
-bar describes horizontal distance near the bottom of the view. Fit/reset honours
-the selected tilt. The mode is retained when changing charts or choosing places.
+## Camera and relief
 
-The viewer now supports geographically indexed overhead/perspective photographs and
-terrain/seabed relief decoded from embedded DEM. Heights are converted from the DEM
-unit flag to metres and missing values remain gaps. The adjustable height scale is
-explicit. Individual building models and Garmin MarinerEye/FishEye rendering are not
-reproduced. Chart depth-area colours remain unverified.
+A single projected camera provides pan, zoom, rotation and tilt. It projects
+labels, features, routes and the 3D terrain using the same view. The four ground
+corners determine viewport requests. Geometry is clipped before perspective
+division. The scale bar describes horizontal distance near the bottom of the view.
+
+The 2D chart is also the fallback when the browser lacks WebGL 2 or the chart has
+no supported DEM. In 3D, the browser loads a local Three.js module. Elevation
+tiles follow a fixed geographic grid, with up to 12 tiles per view and 65 or 129
+samples per side. Shared edges connect adjacent detail levels. A separate
+high-resolution mask uses the ordered land and depth polygons to retain small
+islands, even when DEM nodes miss them. Elevation tapers near the shoreline to
+limit discrepancies. Heights and coastline data can still disagree.
+
+Surface mode keeps the water level and uses depth shading. Seabed mode displaces
+the bottom and shows contours interpolated from the elevation field. Ray picking
+reports the underlying model value before vertical exaggeration. Chart soundings
+are independent observations. Navigation marks are simplified and use neutral
+colours. No unverified MAR field is interpreted as a depth or a building.
 
 ## Read-only inspection
 
@@ -47,9 +54,8 @@ MET section descriptors and product metadata can be inventoried independently of
 MAR. Product branding alone does not verify which premium payloads are present.
 Neither marine format is exposed as new rendering data in this version.
 
-Further work should establish section semantics and units against independently
-decoded chart features before adding bottom geometry. Image support needs an
-actual decodable image together with its geographic or POI association.
+Further work on MAR should verify section semantics and units independently
+before exposing those records to the renderer.
 
 ## References
 
@@ -60,10 +66,8 @@ actual decodable image together with its geographic or POI association.
 ## Validation
 
 ```sh
-node tests/view.cjs
-node tests/features.cjs
-node tests/features-browser.cjs
-node tests/search-browser.cjs
+node tests/run.cjs --unit
+node tests/run.cjs --browser
 python tests/test_vision.py
 cargo fmt --check
 cargo test --release --locked
@@ -90,9 +94,29 @@ checked. Thumbnails are read only from bounded JPEG EXIF segments.
 DEM is separate from MAR. The DEM reader follows GMP DEM headers and level/block
 tables, decodes the headerless JPEG-LS stream, handles constant and missing tiles,
 clamps samples according to the level metadata and applies the feet/metres flag.
-The renderer uses a bounded 49×49 grid and leaves missing data unfilled. DEM can
-include positive land and negative bottom elevations. This does not classify
-unverified MAR fields as depths or create building meshes.
+The original 49×49 request retains nearest-sample behaviour. Interpolated
+requests use adjacent native samples, including across block boundaries, and
+preserve gaps when a required value is missing. The block cache is bounded per
+chart. Positive land elevations and negative bottom elevations are supported.
+
+The route profile queries only cells touched by its samples, with up to 20
+tiles and 640 positions. The profile breaks at missing or non-negative model
+samples. A separate spatial index finds the nearest leg for each chart sounding
+within 50 m. The profile keeps these as individual dots and exposes the lateral
+offset. This cannot establish the shallowest depth along the route.
+
+## Embedded aerial imagery
+
+The optional raster reader associates class `0x10613` polygons with image
+references in the LBL index. Raster use requires a matching image span,
+plausible bounds and an associated footprint. Empty polygons are omitted.
+Partial footprints are clipped to their chart polygons. The reader validates
+bounded JPEG payloads before serving them. Harbour photos use a separate path.
+
+The viewer draws the coarse imagery before finer insets. It uses a projected
+mosaic for the current view and aligns its texture to the 3D surface. Only the
+chart supplies this imagery. Internal agreement between records does not
+verify absolute registration, acquisition date or the sensor used.
 
 The JPEG-LS implementation is adapted from GPXSee (`jls.cpp`, `jls.h`,
 `demfile.cpp`); see THIRD_PARTY.md. Real-chart validation uses private extracted

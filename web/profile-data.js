@@ -117,6 +117,47 @@ const ChartProfileData=(()=>{
   }
   return result.sort((a,b)=>a.nm-b.nm||a.offset-b.offset||a.depth-b.depth);
  }
- return {track,samples,soundings,MAX_SAMPLES};
+ // Mask negative model samples on charted land. Also split the line where
+ // a narrow island fits *between* adjacent samples. Test only the sections
+ // whose bounding boxes overlap the polygon, using the same index as above.
+ function landGaps(points,features){
+  const land=new Set(),breaks=new Set(),segments=[];
+  for(let i=1;i<points.length;i++){
+   const [ax,ay]=points[i-1].coord,[bx,by]=points[i].coord;
+   if(Math.abs(bx-ax)>180){breaks.add(i);continue}
+   segments.push({ax,ay,bx,by,i});
+  }
+  const tree=index(segments);
+  for(const f of features){
+   if(f.kind!=='polygon'||f.type<0x10100||f.type>0x10102||f.coords.length<3)continue;
+   let w=Infinity,s=Infinity,e=-Infinity,n=-Infinity;
+   for(const [x,y] of f.coords){w=Math.min(x,w);e=Math.max(x,e);s=Math.min(y,s);n=Math.max(y,n)}
+   function visit(box){
+    if(box.east<w||box.west>e||box.north<s||box.south>n)return;
+    if(!box.legs){visit(box.left);visit(box.right);return}
+    for(const {ax,ay,bx,by,i} of box.legs){
+     if(Math.max(ax,bx)<w||Math.min(ax,bx)>e||Math.max(ay,by)<s||Math.min(ay,by)>n)continue;
+     let a=false,b=false;
+     let [x,y]=f.coords.at(-1);
+     for(const [u,v] of f.coords){
+      if((y>ay)!==(v>ay)&&ax<x+(u-x)*(ay-y)/(v-y))a=!a;
+      if((y>by)!==(v>by)&&bx<x+(u-x)*(by-y)/(v-y))b=!b;
+      const det=(bx-ax)*(v-y)-(by-ay)*(u-x);
+      if(det){
+       const t=((x-ax)*(v-y)-(y-ay)*(u-x))/det;
+       const r=((x-ax)*(by-ay)-(y-ay)*(bx-ax))/det;
+       if(t>=0&&t<=1&&r>=0&&r<=1)breaks.add(i);
+      }
+      x=u;y=v;
+     }
+     if(a)land.add(i-1);
+     if(b)land.add(i);
+    }
+   }
+   visit(tree);
+  }
+  return {land,breaks};
+ }
+ return {track,samples,soundings,landGaps,MAX_SAMPLES};
 })();
 if(typeof module==='object'&&module.exports)module.exports=ChartProfileData;

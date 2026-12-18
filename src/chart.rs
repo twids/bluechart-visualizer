@@ -98,6 +98,7 @@ pub struct Chart {
     pub overview_destination: Option<std::path::PathBuf>,
     pub media: Mutex<Option<Arc<crate::media::Media>>>,
     pub terrain: Mutex<Option<Arc<crate::terrain::Terrain>>>,
+    pub rasters: Mutex<Option<Arc<crate::raster::Rasters>>>,
 }
 impl Chart {
     pub fn open(
@@ -176,6 +177,7 @@ impl Chart {
             overview_destination: overview.map(Path::to_path_buf),
             media: Mutex::new(None),
             terrain: Mutex::new(None),
+            rasters: Mutex::new(None),
         })
     }
     pub fn publish_overview(&self, path: &Path) {
@@ -733,6 +735,6 @@ impl Chart {
         )
     }
     pub fn metadata(&self) -> Value {
-        json!({"chart_id":self.id,"title":self.img.title,"file_size":self.img.size,"block_size":self.img.block_size,"parts":self.img.parts.len(),"tiles":self.tiles.iter().map(|t|json!({"id":t.id,"bbox":t.bbox,"levels":t.levels,"subdivisions":t.levels.iter().map(|l|l.count).sum::<usize>()})).collect::<Vec<_>>(),"warnings":self.warnings,"initial_bbox":self.tiles[0].bbox,"coverage_bbox":self.coverage,"coverage_bounds":self.coverage,"overview_available":self.overview.lock().unwrap().is_some(),"limitations":["Technical prototype; not for navigation.","3D terrain and seabed use embedded DEM heights where available; the height scale is adjustable.","Simplified symbols; light sectors, NET labels and satellite map overlays are not displayed.","Experimental routes do not verify depths, bridge clearance or all hazards."]})
+        json!({"chart_id":self.id,"title":self.img.title,"file_size":self.img.size,"block_size":self.img.block_size,"parts":self.img.parts.len(),"tiles":self.tiles.iter().map(|t|json!({"id":t.id,"bbox":t.bbox,"levels":t.levels,"subdivisions":t.levels.iter().map(|l|l.count).sum::<usize>()})).collect::<Vec<_>>(),"warnings":self.warnings,"initial_bbox":self.tiles[0].bbox,"coverage_bbox":self.coverage,"coverage_bounds":self.coverage,"overview_available":self.overview.lock().unwrap().is_some(),"limitations":["Technical prototype; not for navigation.","3D terrain and seabed use embedded DEM heights where available; the height scale is adjustable.","Simplified symbols. Light sectors and NET labels are not displayed.","Embedded aerial imagery has limited coverage. Dates and positional accuracy are unknown.","Experimental routes do not verify depths, bridge clearance or all hazards."]})
     }
 }

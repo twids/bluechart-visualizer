@@ -7,6 +7,7 @@ mod jls;
 mod marine_text;
 mod media;
 mod overview;
+mod raster;
 mod search;
 mod terrain;
 #[cfg(test)]
@@ -196,6 +197,8 @@ fn script(path: &str) -> Option<&'static [u8]> {
         "place-panel.js",
         "measure.js",
         "compare.js",
+        "imagery.js",
+        "flight.js",
         "profile-data.js",
         "profile.js",
         "terrain.js",
@@ -260,7 +263,7 @@ async fn handle(
                 gzip,
             )
         }
-        "/api/metadata" | "/api/features" | "/api/search" | "/api/photos" | "/api/photo" | "/api/terrain" => {}
+        "/api/metadata" | "/api/features" | "/api/search" | "/api/photos" | "/api/photo" | "/api/terrain" | "/api/rasters" | "/api/raster" => {}
         _ => return error(StatusCode::NOT_FOUND, "Not found"),
     }
     // Decode query values without accepting arbitrary paths or URLs.
@@ -306,10 +309,14 @@ async fn handle(
             Err(e) => error(StatusCode::BAD_REQUEST, &e.to_string()),
         };
     }
-    if uri.path() == "/api/photos" || uri.path() == "/api/photo" || uri.path() == "/api/terrain" {
+    if matches!(
+        uri.path(),
+        "/api/photos" | "/api/photo" | "/api/terrain" | "/api/rasters" | "/api/raster"
+    ) {
         let terrain = uri.path() == "/api/terrain";
-        let listing = uri.path() != "/api/photo";
-        let size = match grid_size(q.size.as_deref()) {
+        let raster = matches!(uri.path(), "/api/rasters" | "/api/raster");
+        let listing = !matches!(uri.path(), "/api/photo" | "/api/raster");
+        let size = match grid_size(if terrain { q.size.as_deref() } else { None }) {
             Ok(size) => size,
             Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
         };
@@ -319,16 +326,24 @@ async fn handle(
             } else {
                 None
             };
-            if !listing {
+            if raster {
                 ensure!(
-                    q.chart.as_deref().is_some_and(|c| c != "auto"),
+                    q.thumbnail.is_none(),
+                    "Thumbnail flag is not accepted for imagery"
+                );
+            }
+            if !listing || raster {
+                ensure!(
+                    q.chart
+                        .as_deref()
+                        .is_some_and(|c| !c.is_empty() && c != "auto"),
                     "An explicit chart is required"
                 );
             }
             let index = app.catalog.select(q.chart.as_deref(), bbox)?;
             ensure!(
                 app.catalog.entries[index].policy.role == "base",
-                "Photos require a base chart"
+                "This layer requires a base chart"
             );
             let image = if listing {
                 0
@@ -339,16 +354,30 @@ async fn handle(
                     .parse::<usize>()?
             };
             let tile = q.tile.unwrap_or_default();
-            ensure!(tile.len() <= 8 && tile.is_ascii(), "Invalid photo source");
+            ensure!(tile.len() <= 8 && tile.is_ascii(), "Invalid image source");
+            let bits = if raster && listing {
+                let bits = q.bits.as_deref().unwrap_or("24").parse::<u8>()?;
+                ensure!((11..=24).contains(&bits), "Invalid detail level");
+                bits
+            } else {
+                0
+            };
+            if raster && !listing {
+                ensure!(
+                    !tile.is_empty() && tile.bytes().all(|c| c.is_ascii_alphanumeric()),
+                    "Invalid raster tile"
+                );
+            }
             Ok((
                 index,
                 bbox,
                 image,
                 tile,
                 flag(q.thumbnail.as_deref(), false)?,
+                bits,
             ))
         })();
-        let (index, bbox, image, tile, thumbnail) = match validated {
+        let (index, bbox, image, tile, thumbnail, bits) = match validated {
             Ok(v) => v,
             Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
         };
@@ -366,6 +395,15 @@ async fn handle(
                 let data = if size == 49 { terrain.grid(chart, bounds)? }
                     else { terrain.grid_sized(chart, bounds, size)? };
                 return Ok(serde_json::to_vec(&data)?);
+            }
+            if raster {
+                let rasters = raster::Rasters::get(chart)?;
+                if let Some(bounds) = bbox {
+                    let mut view = serde_json::to_value(rasters.view(bounds, bits))?;
+                    view["chart_id"] = json!(chart.id);
+                    return Ok(serde_json::to_vec(&view)?);
+                }
+                return rasters.image(chart, &tile, image);
             }
             let media = media::Media::get(chart)?;
             if let Some(b) = bbox {
@@ -386,7 +424,10 @@ async fn handle(
                 listing && gzip,
             ),
             Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e.to_string()),
-            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Photo worker failed"),
+            Err(_) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Chart layer worker failed",
+            ),
         };
     }
     let validated = (|| -> Result<_> {
@@ -462,6 +503,9 @@ async fn handle(
         } else {
             json!({"features": [], "warnings": ["Outside chart coverage."], "stats": {}, "chart_id": chart.id, "chart_title": chart.img.title})
         };
+        // An ordinary map can straddle the chart boundary. Routing needs to
+        // know when some of its search area was never checked for obstacles.
+        payload["coverage_clipped"] = json!(!contains(chart.coverage, bbox));
         for i in overlays {
             // Companion contours are useful at detail scales, not in an overview.
             if payload["stats"]["effective_bits"].as_u64().is_some_and(|b| b <= 17) { break; }

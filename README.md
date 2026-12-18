@@ -1,9 +1,10 @@
-# Chart Viewer
+# BlueChart Viewer
 
 An experimental browser viewer for compatible, user-supplied IMG marine charts.
 The backend, chart decoder and overview builder are a standalone Rust application.
 The browser provides panning, zooming, chart selection, depth soundings, labels,
-simplified symbols, layers and an automatically selected chart source.
+tiled 3D terrain, local route planning and an automatically selected chart source.
+Controls are available in English and Swedish.
 
 No chart files, extracted chart data, caches or chart screenshots are included.
 Supply your own charts. The software license grants no rights to chart content.
@@ -62,26 +63,66 @@ file before changing its status from partial to supported. A supplementary file
 can be configured as a layer on its base chart rather than a separate base.
 No charts, product-specific examples or private deployment configuration are bundled.
 
-Drag to pan, scroll/double-click or use the buttons to zoom. Arrow keys pan;
-plus/minus zoom; Home restores the initial view. The coverage button fits the
-selected chart.
+### Working with the chart
 
-**Route planning** selects two chart points and attempts an experimental route,
-showing its distance in nautical miles. It requests chart features for the route
-area and avoids decoded land, shorelines and selected mapped hazards with an
-approximate margin. Routes are limited to points within roughly 12 km and
-may fail when chart detail is insufficient. The calculated line does not verify
-depth, bridge clearance, water coverage or all hazards and is not for navigation.
-Clear the route or select another chart to remove it.
-Use **Plot route** to place multiple points manually; the line and total distance
-update as points are added. Undo removes the most recent point and Finish ends
-point placement. Drag any manual point to move it, even after finishing; the
-distance updates immediately. Manual lines are not checked against land, depth or hazards.
+Drag to pan, scroll or pinch to zoom, and twist with two fingers to rotate.
+The compass resets north. Arrow keys pan, plus and minus zoom, and Home restores
+the initial view. The coverage button fits the selected chart. On a phone, the
+bottom toolbar opens a sheet that you can raise, lower or close. On larger screens,
+select the active tab to collapse its panel. Full screen also works as a map-only
+layout when the browser's fullscreen API is unavailable.
 
-**3D view** toggles a perspective view of the chart plane, with a **Tilt** slider
-from 0–60°. Right-drag to rotate and tilt the camera. Pan, zoom, search and object inspection also work when tilted. Terrain
-and seabed heights use embedded DEM where available. The height scale is shown explicitly. See [VISION.md](VISION.md) for the camera,
-format investigation and read-only marine section inventory tool.
+Switch between English and Swedish or between day and night colours in the header.
+Those preferences use browser storage. The current view URL includes the chart,
+centre, scale and orientation, plus 3D mode and exaggeration when enabled.
+The URL excludes saved routes and notes. Location tracking is optional and requires
+browser permission. A shared view URL can reveal the location on screen.
+
+In **Tools**, choose **Measure distance** and tap points to read the last leg,
+true bearing and total distance. **Compare in 2D** draws a second readable base
+chart on the right, with a draggable divider. Both sides share the camera.
+Chart inspection follows the divider. Comparison ends when you change the base
+chart or enter 3D. Aerial imagery is hidden during comparison.
+
+### Routes
+
+Use **Automatic route** for an experimental two-point line. The calculation uses
+chart features in the area and an approximate margin around decoded land,
+shorelines and selected mapped hazards. It is limited to about 12 km between
+endpoints. A single chart must cover the whole calculation area, including
+the margin. Calculation can fail if detail is insufficient. **Plot route** adds points
+manually. Drag points to adjust them, Undo to remove the last point, or Finish
+to end placement. Manual lines receive no obstacle check. Neither mode verifies
+safe depth, overhead clearance, water coverage or all hazards.
+
+Changing the chart keeps the points. The viewer reads nearby soundings again and
+tries to recalculate automatic routes. If that fails, the previous line stays
+dashed with a warning. A source warning also appears when the chart used for the
+route differs from the one selected automatically for the visible area.
+
+- Enter knots for estimated time and expand the legs for distances and initial
+  true bearings. Time uses constant speed without wind, current or stops.
+- Save named routes in this browser or export a GPX file. GPX import reads files
+  locally, accepts at most 2 MiB and 2,000 points, and keeps track segments
+  separate. Saved and imported lines reopen as editable points. No GPX file or
+  personal library is uploaded. Map and depth requests still include the area.
+- **Depth profile** plots model depths separately from individual chart soundings
+  within 50 m of the route. Move the cursor to identify a location on the map.
+  Missing model values and known land crossings break the line when detailed
+  polygons are available. Each selected sounding shows its distance along the
+  route and its offset. The model alone cannot identify every island.
+  The shallowest nearby measurement does not establish a safe minimum depth.
+- **Preview in 3D** follows the line at a simulated speed. Pause, seek or change
+  playback rate. Close the preview or press Escape to return. Dragging the map
+  takes control at the current location.
+
+### 3D and inspection
+
+Choose **3D**, then **Surface** or **Seabed**. Right-drag to rotate and tilt.
+The settings button opens the tilt control (0–60°), land height, seabed scale
+and coverage diagnostics. The compass and shared URL reflect camera rotation.
+See [VISION.md](VISION.md) for the camera, data formats and inspection tool.
+
 Hover over or tap points, lines and areas to inspect their readable type, chart
 label, available depth and coordinates. Unknown types retain their raw code and
 are explicitly marked as unidentified. Marine type names depend on geometry:
@@ -123,7 +164,15 @@ suggestions. Escape dismisses suggestions first; another Escape or the clear but
 clears the search and location highlight. Selecting a result
 centres and zooms the map without changing the chart selection. Names match without
 case or accents (`Ostergard` matches `Östergård`); exact names rank before prefixes
-and substrings. At most 20 results are shown. Results depend on decoder support.
+and substrings. Matching names within 150 m of a group representative can be
+expanded in the full results. Each alternative retains its own chart and photos.
+Up to 20 groups are shown.
+
+Coordinates use latitude first, for example `59.5, 18.2`, `59,5; 18,2` or
+`59° 30′ N 18° 12′ E`. Coordinate input is parsed in the browser. **Places**
+shows up to 12 recent selections and saved pins. Use **Drop a pin** or the map
+context menu to save a point with a name and a note. Saved places and routes
+are local to this browser profile and origin. Clearing site storage removes them.
 
 On every server startup, missing, stale or invalid search indexes are built in the
 background for each readable base chart. Existing valid indexes are reused. New or
@@ -177,9 +226,12 @@ Missing or invalid overview caches are built in the background at startup and be
   availability and limitations. `chart=auto` returns combined supported coverage.
 - `GET /api/features?chart=ID&bbox=WEST,SOUTH,EAST,NORTH&bits=23`: decoded objects,
   warnings, active chart ID/title and statistics. Coordinates use WGS 84.
+  `coverage_clipped` indicates that the requested area extends beyond the
+  bounds of the active base chart.
 - `GET /api/search?chart=ID&q=TEXT`: up to 20 ranked `results` with `chart_id`,
   `chart_title`, `label`, `kind`, `type`, `coordinates` (`[lon,lat]`) and `bounds`
   (`[west,south,east,north]`), plus `warnings` for unavailable indexes.
+  Grouped results include `match_count` and up to 12 `alternatives`.
   Omit `chart` for the default or use `auto` for all supported base charts.
   Trimmed queries require 1–100 characters without control characters; malformed
   queries, unknown charts and overlay selections return HTTP 400. Busy search
@@ -199,6 +251,9 @@ to connected clients; configure access according to your chart permissions.
 ```sh
 cargo test --release --locked
 cargo fmt --check
+node tests/run.cjs --unit
+node tests/run.cjs --browser
+python tests/test_vision.py
 ```
 
 Feature naming and geometry inspection have synthetic checks that do not need
@@ -212,8 +267,11 @@ headers, signed coordinates, bit boundaries, variable lengths, sounding attribut
 truncation, cache isolation/budget, query validation and catalog selection with
 synthetic files, including a deliberately invalid extra file.
 
-Optional browser smoke checks use `node tests/browser-smoke.cjs` with Playwright
-and a running viewer. Rust tests use synthetic data; no real-chart fixtures,
+Optional smoke checks use `node tests/browser-smoke.cjs` with Playwright and a
+running viewer. For a known view with DEM, set `BLUECHART_URL` to a shared 3D
+view URL and run `node tests/relief-smoke.cjs`. For coverage with DEM, aerial
+imagery and two base charts, run `node tests/explore-smoke.cjs`. Those two tests
+save private captures under `artifacts/` only when `BLUECHART_CAPTURE=1`. Rust tests use synthetic data; no real-chart fixtures,
 extracted geometry, private fixture manifests or screenshots are bundled.
 
 `node tests/search-browser.cjs` checks search with a synthetic API and Playwright:
@@ -230,8 +288,7 @@ two-client check for performance validation; no extensive benchmark suite is req
 
 Technical prototype, not for navigation. Symbols are simplified. Depth-area colors
 have no verified depth legend. Some labels and attributes are omitted. Light sectors,
-NET labels, Huffman coordinates and satellite map overlays are not
-implemented. A chart providing these features can still expose supported 2D content.
+NET labels and Huffman coordinates remain unsupported. A chart providing these features can still expose supported 2D content.
 
 See [LICENSE](LICENSE) and [THIRD_PARTY.md](THIRD_PARTY.md). Software is GPL-3.0-only;
 chart content retains its own rights. Do not commit charts, extracted geometry,
@@ -250,11 +307,20 @@ without accents; matching names at separate locations remain separate results.
 Photo search uses the chart media catalog and does not require rebuilding the
 existing place indexes.
 
-In **3D view**, **Terrain & seabed** uses available IMG DEM heights. **Height scale**
-controls vertical exaggeration (1–10×; default 3×). Missing DEM samples remain gaps;
-charts without DEM retain the chart plane. DEM coverage and detail vary. These are
-terrain/bottom elevations, not individual building models or a reproduction of
-Garmin's renderer.
+The viewer loads Three.js locally on demand. WebGL 2 renders the embedded DEM on
+world-aligned tiles. The vector coastline controls the visible boundary. Source
+spacing is shown separately from display resolution. Land height defaults to 2×,
+seabed relief to 3×. Both controls range from 1× to 10×. Surface mode keeps
+water level. Seabed mode replaces flat depth contours with model isolines at
+5 m intervals down to 30 m, then 10 m intervals. The coverage option marks
+missing cells in amber. Missing elevation data or an unavailable GPU leaves
+the chart plane visible. No individual building models are inferred.
+
+**Aerial imagery** is opt-in. Supported embedded raster references are aligned
+to checked chart bounds and cropped where needed. Imagery appears under the
+vector overlays in 2D and on the 3D surface. Age, sensor and absolute geographic
+accuracy are unverified. Missing coverage leaves the chart visible. No remote
+imagery service or persistent image cache is used.
 
 - `GET /api/photos?chart=ID&bbox=WEST,SOUTH,EAST,NORTH`: up to 250 geographically
   indexed photographs, labels, positions, image IDs and overhead/perspective status.
@@ -262,7 +328,12 @@ Garmin's renderer.
   embedded EXIF thumbnail; omit `thumbnail` for the full photograph. Only known
   photo references are accepted; arbitrary IMG bytes/files are not served.
 - `GET /api/terrain?chart=ID&bbox=WEST,SOUTH,EAST,NORTH`: a bounded 49×49 grid in
-  metres, with null for missing values, geographic bounds and source `chart_dem`.
+  metres with null for missing values, geographic bounds and source `chart_dem`.
+  Request `size=65` or `size=129` for interpolation and estimated source spacing.
+- `GET /api/rasters?chart=ID&bbox=WEST,SOUTH,EAST,NORTH&bits=24` returns up to
+  96 registered chart image references, coarse layers before fine insets.
+- `GET /api/raster?chart=ID&tile=TILE&image=N` serves an indexed image from
+  that set. Both aerial endpoints require an explicit base chart ID.
 
 Image and DEM parsing happen on demand in bounded workers. Images are read from
 the original chart allocation chains, without extracting a persistent photo library.

@@ -24,6 +24,7 @@ run(async({page,click,ready,requests})=>{
  assert(await page.evaluate(()=>routePicking),'manual plotting remains active on chart change');
  await el('route-finish').click();await el('route-speed').fill('12');
  await el('route-legs').locator('summary').click();
+ await el('route-leg-rows').locator('tr').first().waitFor();
  assert.equal(await el('route-leg-rows').locator('tr').count(),2);
  assert.match(await el('route-time').innerText(),/0:\d\d h at 12 kn/);
  await el('route-name').fill('Äng & <sund>');await el('route-save').click();

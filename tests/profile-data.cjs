@@ -3,7 +3,7 @@
 const assert=require('node:assert/strict');
 const {distanceNm,nearbySoundings}=require('../web/routing.js');
 const {stats,MAX_POINTS}=require('../web/voyages.js');
-const {track,samples,soundings,MAX_SAMPLES}=require('../web/profile-data.js');
+const {track,samples,soundings,landGaps,MAX_SAMPLES}=require('../web/profile-data.js');
 const near=(actual,expected,tol=1e-8)=>assert(Math.abs(actual-expected)<tol,`${actual} ≠ ${expected}`);
 const sounding=(lon,lat,depth=7,type=0x10301)=>({kind:'point',type,depth_m:depth,coords:[[lon,lat]]});
 
@@ -118,4 +118,10 @@ projected.forEach((p,i)=>{
  assert.deepEqual(voyage.at(p.nm),long[i]);
 });
 assert.equal(projected.at(-1).nm,voyage.nm);
-console.log('Route profile samples and indexed soundings passed for',long.length,'points and',features.length,'features');
+const island=(west,east,type=0x10101)=>({kind:'polygon',type,coords:[[west,-1],[east,-1],[east,1],[west,1]]});
+const gaps=landGaps(Array.from({length:20},(_,i)=>({coord:[i,0]})),[
+ island(1.9,2.1),island(3.2,3.8),island(6,11,0x10302),island(18.9,19.5),island(20,21)
+]);
+assert.deepEqual([...gaps.land],[2,19]);
+assert.deepEqual([...gaps.breaks],[2,3,4,19]);
+console.log('Route profile samples, charted land and indexed soundings passed for',long.length,'points and',features.length,'features');

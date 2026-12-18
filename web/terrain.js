@@ -16,6 +16,7 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   }
   function cancel(){
     sequence++;controller?.abort();controller=null;
+    status.setAttribute('aria-busy','false');
   }
   function clear(){
     cancel();chart=null;active=[];previous=[];polygons=[];points=[];
@@ -99,7 +100,13 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
           const grid=await read(id,tile,signal);
           if(signal.aborted)return;
           complete.push({...tile,grid});
-        }catch(error){if(signal.aborted)return;failed++}
+        }catch(error){
+          if(signal.aborted)return;
+          failed++;
+          // Display the gap, but allow a transient failure to be retried.
+          complete.push({...tile,grid:{bounds:tile.bounds,width:2,height:2,available:0,
+            elevations_m:[null,null,null,null]}});
+        }
       }
     }
     await Promise.all([worker(),worker()]);
@@ -144,13 +151,13 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     }
     ctx.restore();
   }
-  function draw(ctx,camera,layers){
+  function draw(ctx,camera,layers,aerial=null){
     marks.clear();visible=false;target.dataset.renderer='flat';
     if(!isOn())return;
     if(renderer && !lost && ready){
       try{
         marks=renderer.render(ctx,camera,active,polygons,points,{
-          ...layers, bottom:mode==='seabed', heightScale:+scale.value,
+          ...layers, aerial, bottom:mode==='seabed', heightScale:+scale.value,
           depthScale:+depth.value, night:document.documentElement.dataset.theme==='dark'
         });
         visible=true;target.dataset.renderer='webgl';
@@ -210,9 +217,11 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     return {points,spacing};
   }
   return {load,draw,clear,cancel,configure,state,transect,
+    get ready(){return ready&&isOn()&&!lost},
     symbol:f=>marks.get(f),
     offset:(p,anchor)=>visible?renderer.offset(p,anchor):0,
     pick:(x,y)=>visible?renderer.pick(x,y):null,
+    sampleAt:coord=>visible?renderer.sampleAt(coord):null,
     get seabed(){return visible&&mode==='seabed'},
     get visible(){return visible}
   };

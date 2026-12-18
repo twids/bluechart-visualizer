@@ -18,9 +18,12 @@ run(async({page,click,requests})=>{
  await click([18.03,59.05]);await click([18.07,59.05]);await el('route-finish').click();
  await el('route-profile').click();
  await page.waitForFunction(()=>document.querySelector('#profile-status').textContent.includes('model grid'));
- assert.equal(await page.locator('.profile-line').count(),2,'missing data must split the model');
+ assert.equal(await page.locator('.profile-line').count(),3,'missing data and charted land must both split the model');
+ assert.match(await el('profile-status').textContent(),/1 nearby sounding ·/);
  assert.equal(await page.locator('.profile-dot').count(),1,'one sounding, no line between duplicate observations');
  assert.match(await el('profile-model').textContent(),/8\.0 m/);
+ await el('profile-cursor').fill('250');
+ assert.match(await el('profile-model').textContent(),/No model/,'negative heights under an island are not depths');
  await el('profile-cursor').fill('500');
  assert.match(await el('profile-model').textContent(),/No model/);
  assert.match(await el('profile-sounding').textContent(),/4\.7 m.*0 m off route/);
@@ -41,4 +44,6 @@ run(async({page,click,requests})=>{
  assert(await el('profile').isHidden());
  assert(await el('profile-target').isHidden());
  console.log('Depth profile passed: gaps, duplicate observations, keyboard cursor, focus and grid reuse');
-},{api,features:[...defaultFeatures,{...defaultFeatures[2],tile:'OTHER'}]}).catch(e=>{console.error(e);process.exitCode=1});
+},{api,features:[...defaultFeatures,{...defaultFeatures[2],tile:'OTHER'},
+ {kind:'polygon',type:0x10101,tile:'ROCK',coords:[[18.039,59.049],[18.041,59.049],[18.041,59.051],[18.039,59.051]]}
+]}).catch(e=>{console.error(e);process.exitCode=1});

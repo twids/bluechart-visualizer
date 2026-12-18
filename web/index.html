@@ -20,6 +20,8 @@
   <script src="/place-panel.js" defer></script>
   <script src="/measure.js" defer></script>
   <script src="/compare.js" defer></script>
+  <script src="/imagery.js" defer></script>
+  <script src="/flight.js" defer></script>
   <script src="/profile-data.js" defer></script>
   <script src="/profile.js" defer></script>
   <script src="/shell.js" defer></script>
@@ -85,6 +87,12 @@
     <label><input type="checkbox" data-layer="unknownAreas"><i class="swatch unidentified"></i>Unidentified areas</label>
     <label><input type="checkbox" data-layer="text" checked><span class="sample">Aa</span>Place names & labels</label>
     <label><input type="checkbox" data-layer="fishing"><span class="sample">≋</span>Extra fishing contours</label>
+    <label><input id="imagery-on" type="checkbox"><i class="swatch aerial"></i>Aerial imagery</label>
+    <div id="imagery-settings" hidden>
+      <label class="inline-field" for="imagery-alpha">Opacity <output id="imagery-value" for="imagery-alpha">75%</output></label>
+      <input id="imagery-alpha" type="range" min="0" max="100" step="5" value="75">
+      <p class="muted" id="imagery-status" role="status"></p>
+    </div>
   </div></section>
     </div>
     <div id="panel-route" class="panel" hidden>
@@ -113,6 +121,7 @@
           <button type="button" id="route-export" disabled>Export GPX</button>
         </div>
         <div class="row"><button id="open-profile" type="button" disabled>Depth profile</button></div>
+        <div class="row"><button id="flight-start" type="button" disabled>Preview in 3D</button></div>
       </section>
       <section>
         <h2>My routes</h2>
@@ -270,16 +279,43 @@
       <p id="place-copy-status" role="status" hidden></p>
     </section>
     <div id="route-info" aria-label="Route information" hidden>
-      <div class="route-info-header"><span id="route-kind">Automatic route</span><button id="route-info-clear" type="button" aria-label="Clear route" title="Clear route">×</button></div>
+      <div class="route-info-header">
+        <span id="route-kind">Automatic route</span>
+        <button id="route-collapse" type="button" aria-label="Collapse route information" title="Collapse route information" aria-expanded="true"></button>
+        <button id="route-info-clear" type="button" aria-label="Clear route" title="Clear route">×</button>
+      </div>
       <div id="route-distance" hidden><strong id="route-distance-value"></strong><span>nautical miles</span></div>
       <p id="route-time" hidden></p><p id="route-change" hidden></p>
       <p id="route-meta" hidden></p><p id="route-depth" role="status" aria-live="polite" hidden></p><p id="route-status" role="status" aria-live="polite"></p>
       <p id="route-hint" hidden>Drag points to adjust your route.</p>
+      <div id="plot-actions">
+        <button id="plot-undo" type="button" disabled>Undo point</button>
+        <button id="plot-finish" type="button" class="primary" disabled>Finish</button>
+      </div>
       <button id="route-details" type="button" hidden>Route details</button>
       <button id="route-profile" type="button" hidden>Depth profile</button>
+      <button id="route-fly" type="button" hidden>Preview in 3D</button>
       <p id="route-warning">Experimental · Depth and hazards are not verified. Not for navigation.</p>
     </div>
     <div id="profile-target" hidden></div>
+    <div id="flight-marker" hidden aria-hidden="true">
+      <svg viewBox="0 0 32 32"><path d="M16 2 28 29 16 24 4 29Z" fill="#f97336" stroke="white" stroke-width="2.5"/></svg>
+    </div>
+    <section id="flight" aria-label="Route preview" hidden>
+      <div class="flight-top">
+        <strong>Route preview</strong><span id="flight-distance"></span>
+        <button id="flight-stop" class="icon" data-icon="close" type="button" title="End preview" aria-label="End preview"></button>
+      </div>
+      <div class="flight-bottom">
+        <button id="flight-play" type="button">Pause</button>
+        <input id="flight-position" type="range" min="0" max="10000" value="0" step="1" aria-label="Preview position">
+        <select id="flight-rate" aria-label="Playback speed">
+          <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+          <option value="2">2×</option><option value="4">4×</option>
+        </select>
+      </div>
+      <small>Simulated speed · not for navigation</small>
+    </section>
     <section id="profile" aria-labelledby="profile-title" hidden>
       <div class="panel-heading">
         <h2 id="profile-title">Depth profile</h2>

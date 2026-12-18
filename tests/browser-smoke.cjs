@@ -33,8 +33,13 @@ const fs = require('node:fs');
  assert(colors>30,'Canvas should contain actual chart detail');
  assert.deepEqual(errors,[]);
  assert(requests.every(url=>url.startsWith(base)),'No external browser resources');
+ // A chart's initial bounds may already be its full extent.
+ const coverage=await page.evaluate(()=>meta.coverage_bbox);
+ const closerBBox=await action(()=>page.getByRole('button',{name:'Zoom in',exact:true}).click());
  const overviewBBox=await action(()=>page.getByRole('button',{name:'Fit chart coverage',exact:true}).click());
- assert.notEqual(overviewBBox,initialBBox);
+ const [w,s,e,n]=overviewBBox.split(',').map(Number);
+ assert.notEqual(overviewBBox,closerBBox);
+ assert(w<=coverage[0]&&s<=coverage[1]&&e>=coverage[2]&&n>=coverage[3],'Fit must show the entire chart');
  assert.equal(await page.locator('#error-count').innerText(),'No decoding errors in this view');
  await action(()=>page.getByRole('button',{name:'Reset view',exact:true}).click());
  // Switch sources rapidly while retaining a populated viewport. API coverage and
