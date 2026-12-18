@@ -88,12 +88,17 @@ chart or enter 3D. Aerial imagery is hidden during comparison.
 
 Use **Automatic route** for an experimental two-point line. The calculation uses
 chart features in the area and an approximate margin around decoded land,
-shorelines and selected mapped hazards. It is limited to about 12 km between
-endpoints. A single chart must cover the whole calculation area, including
-the margin. Calculation can fail if detail is insufficient. **Plot route** adds points
-manually. Drag points to adjust them, Undo to remove the last point, or Finish
-to end placement. Manual lines receive no obstacle check. Neither mode verifies
-safe depth, overhead clearance, water coverage or all hazards.
+shorelines and selected mapped hazards. A single chart must cover the whole
+calculation area, including the margin. The usable range depends on chart
+detail and the size of the calculation grid. Try shorter legs if a route
+exceeds the read budget or would require cells wider than 100 m.
+
+**Plot route** adds points manually. Drag points to adjust them, use **Undo point**
+to remove the last point, or **Finish** to end placement. On a phone these
+actions are also on the map. Opening the profile or preview pauses placement.
+Use **Resume plotting** in **Routes** to continue. Manual lines receive no
+obstacle check. Neither mode verifies safe depth, overhead clearance, water
+coverage or all hazards.
 
 Changing the chart keeps the points. The viewer reads nearby soundings again and
 tries to recalculate automatic routes. If that fails, the previous line stays
@@ -108,9 +113,9 @@ route differs from the one selected automatically for the visible area.
   personal library is uploaded. Map and depth requests still include the area.
 - **Depth profile** plots model depths separately from individual chart soundings
   within 50 m of the route. Move the cursor to identify a location on the map.
-  Missing model values and known land crossings break the line when detailed
-  polygons are available. Each selected sounding shows its distance along the
-  route and its offset. The model alone cannot identify every island.
+  Missing model values break the line. When detailed polygons are available,
+  charted land crossings also break the line. Each selected sounding shows its
+  distance along the route and its offset. The model alone cannot identify every island.
   The shallowest nearby measurement does not establish a safe minimum depth.
 - **Preview in 3D** follows the line at a simulated speed. Pause, seek or change
   playback rate. Close the preview or press Escape to return. Dragging the map
@@ -271,8 +276,12 @@ Optional smoke checks use `node tests/browser-smoke.cjs` with Playwright and a
 running viewer. For a known view with DEM, set `BLUECHART_URL` to a shared 3D
 view URL and run `node tests/relief-smoke.cjs`. For coverage with DEM, aerial
 imagery and two base charts, run `node tests/explore-smoke.cjs`. Those two tests
-save private captures under `artifacts/` only when `BLUECHART_CAPTURE=1`. Rust tests use synthetic data; no real-chart fixtures,
-extracted geometry, private fixture manifests or screenshots are bundled.
+save private captures under `artifacts/` only when `BLUECHART_CAPTURE=1`.
+The default Rust suite uses synthetic data. A separate local regression test
+requires the private Norden chart. Set `BLUECHART_NORDEN_SAMPLE` to its path
+and run `cargo test --release --locked norden_subdivision_regression -- --ignored`.
+No real-chart fixtures, extracted geometry, private fixture manifests or
+screenshots are bundled.
 
 `node tests/search-browser.cjs` checks search with a synthetic API and Playwright:
 debouncing, keyboard and mouse selection, distant locations, Auto scope, missing
