@@ -145,6 +145,27 @@ run(async({page,ready,requests,click})=>{
  assert.equal(await el('boat-course').innerText(),'—');
  await page.evaluate(()=>watches[1].fail({code:3}));
  assert.match(await el('location-status').innerText(),/timed out/);
+ await page.evaluate(()=>{
+  window.noMotionFields=(lon,age)=>{
+   const pos=sample(lon,age);
+   pos.coords.heading=pos.coords.speed=null;
+   return pos;
+  };
+  watches[1].ok(noMotionFields(18.038,7000));
+  watches[1].fail({code:2});
+  watches[1].ok(noMotionFields(18.0382,5000));
+ });
+ assert.equal(await el('boat-course').innerText(),'—','an older fix cannot bridge a signal loss');
+ await page.evaluate(()=>{
+  watches[1].ok(noMotionFields(18.039,1500));
+  watches[1].fail({code:2});
+ });
+ assert(await el('location-marker').isHidden(),'even brief signal loss must hide the marker');
+ assert.equal(await el('boat-speed').innerText(),'—');
+ await page.evaluate(()=>watches[1].ok(noMotionFields(18.0392,0)));
+ await watch(18.0392,0);
+ assert.equal(await el('boat-course').innerText(),'≈090°');
+ assert.match(await el('boat-speed').innerText(),/^≈[0-9.]+ kn$/);
  await page.evaluate(()=>watches[1].ok(sample(18.04)));
  await watch(18.04,0);
  await page.evaluate(()=>{

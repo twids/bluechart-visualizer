@@ -111,6 +111,9 @@ Course up keeps the previous orientation while waiting for a new course.
 
 The camera waits for a position within the selected chart's bounds with
 reported accuracy of 100 m or better. Positions expire after 20 seconds.
+If the provider reports a signal loss, the marker disappears immediately.
+A new fix within three seconds of the last one can still use recent movement
+to estimate missing course and speed. A longer interruption clears that history.
 The viewer suspends location updates when the page is hidden. It keeps recent
 fixes in memory only and leaves the share URL unchanged while tracking.
 Normal chart requests still send the visible map area to the viewer server.

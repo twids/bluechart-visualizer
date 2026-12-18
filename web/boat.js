@@ -3,7 +3,7 @@
 const ChartBoat=(()=>{
   const routing=typeof module==='object'&&module.exports?require('./routing.js'):ChartRouting;
   const voyages=typeof module==='object'&&module.exports?require('./voyages.js'):ChartVoyages;
-  const MAX_AGE=20000,MAX_ACCURACY=100,MIN_MOTION=.5;
+  const MAX_AGE=20000,MAX_ACCURACY=100,MIN_MOTION=.5,RECOVERY_MS=3000;
   const rad=Math.PI/180;
   const turn=(from,to)=>Math.atan2(Math.sin(to-from),Math.cos(to-from));
 
@@ -165,11 +165,17 @@ const ChartBoat=(()=>{
       if(!active)return;
       interrupt();beforeFollow();following=true;orient=up;display();centre(true);
     }
-    function clearFix(){
-      interrupt();clearTimeout(expiry);fix=null;history=[];
+    function clearFix(recovering=false){
+      interrupt();clearTimeout(expiry);fix=null;
+      // Some providers briefly report POSITION_UNAVAILABLE between fixes.
+      // Hide all live readings at once, but allow a fresh measurement to
+      // use recent displacements. Repeated errors cannot extend the window.
+      const remaining=recovering&&history.length?history.at(-1).time+RECOVERY_MS-Date.now():0;
+      if(remaining>0)expiry=setTimeout(()=>{history=[]},remaining);
+      else history=[];
     }
-    function unavailable(message){
-      clearFix();problem=message;display();
+    function unavailable(message,recovering=false){
+      clearFix(recovering);problem=message;display();
     }
     function receive(position){
       const next=readFix(position,history);
@@ -209,7 +215,8 @@ const ChartBoat=(()=>{
         },error=>{
           if(id!==generation)return;
           if(error.code===1)stop('Location access denied. Allow location in your browser settings to try again.');
-          else unavailable(error.code===3?'Location request timed out; still trying…':'Location unavailable; still trying…');
+          else if(error.code===3)unavailable('Location request timed out; still trying…');
+          else unavailable('Location unavailable; still trying…',error.code===2);
         },{enableHighAccuracy:true,maximumAge:2000,timeout:15000});
       }catch{stop('Location access denied. Allow location in your browser settings to try again.')}
     }
