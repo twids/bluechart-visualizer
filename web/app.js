@@ -277,7 +277,7 @@ function draw(full=true){
   const paths=path(f),style=ChartFeatures.lineStyle(f);ctx.lineWidth=style.width;ctx.strokeStyle=darkMap()?(ChartFeatures.layer(f)==='water'?'#437487':f.type===0x10101?'#aab18b':'#a7889c'):style.color;ctx.setLineDash(style.dash);ctx.stroke();ctx.setLineDash([]);for(const points of paths)hits.add(f,points);
  }
  if(routeResult){
-  const paths=camera().paths(routeResult.coords.map(project));ctx.save();ctx.lineWidth=5;ctx.strokeStyle='#fff';ctx.setLineDash([]);ctx.beginPath();for(const points of paths)points.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();ctx.lineWidth=2.5;ctx.strokeStyle='#dc6731';ctx.stroke();ctx.restore();
+  const paths=camera().paths(routeResult.coords.map(project));ctx.save();ctx.lineWidth=5;ctx.strokeStyle='#fff';ctx.setLineDash(routeResult.reference?[7,7]:[]);ctx.beginPath();for(const points of paths)points.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();ctx.lineWidth=2.5;ctx.strokeStyle='#dc6731';ctx.stroke();ctx.restore();
  }
  for(let i=0;i<routePoints.length;i++){const [x,y]=screen(routePoints[i]);if(!Number.isFinite(x)||!Number.isFinite(y))continue;const destination=routeMode!=='manual'&&(routeReverse?!i:!!i);ctx.save();ctx.fillStyle=destination?'#b14e35':'#247e80';ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x,y,8,0,Math.PI*2);ctx.fill();ctx.stroke();ctx.fillStyle='#fff';ctx.font='bold 10px Segoe UI, sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(routeMode==='manual'?String(i+1):destination?'B':'A',x,y);ctx.restore()}
  const occupied=new Set();
@@ -337,6 +337,7 @@ async function speedDetail(chart,bounds,bits,request,signal){
 async function load(){
  if(!meta)return;const request=++sequence;if(controller)controller.abort();controller=new AbortController();const bounds=viewport(),bits=detailBits();setLoading(true);uiText($('status'),'Reading chart tiles…');
  try{const response=await fetch(`/api/features?chart=${encodeURIComponent(selectedChart)}&overlays=${encodeURIComponent([...selectedOverlays].join(','))}&bbox=${bounds.join(',')}&bits=${bits}&fishing=${layers.fishing?1:0}&compact=1&client=${clientId}&generation=${request}`,{signal:controller.signal});const data=await response.json();if(request!==sequence)return;if(!response.ok)throw Error(data.error);
+  visibleChart=data.chart_id||'';routeWarning();
   uiText('active-chart',data.chart_title?'Active: {title}':'',{title:data.chart_title});
   features=data.features;for(const f of features)f.projected=f.coords.map(project);
   let speedFeatures=features;
@@ -392,7 +393,7 @@ function inspectAt(x,y){
 canvas.addEventListener('pointermove',e=>{const r=canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;const p=coord(x,y);$('coords').textContent=`${p[1].toFixed(5)}° N  ${p[0].toFixed(5)}° E`;
  if(drag){if(e.pointerId!==drag.pointerId)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<6)return;e.preventDefault();drag.moved=true;
   if(drag.right&&!drag.rotate)return;
-  if(drag.routeIndex>=0){if(routeMode==='manual'&&routePoints[drag.routeIndex]){const target=coord(x+drag.offset[0],y+drag.offset[1]);if(target.every(Number.isFinite)&&Math.abs(target[1])<=80){routePoints[drag.routeIndex]=target;updateManualRoute()}}return}
+  if(drag.routeIndex>=0){if(routeMode==='manual'&&routePoints[drag.routeIndex]){const target=coord(x+drag.offset[0],y+drag.offset[1]);if(target.every(Number.isFinite)&&Math.abs(target[0])<=180&&Math.abs(target[1])<=85){routePoints[drag.routeIndex]=target;updateManualRoute()}}return}
   pending();clearTimeout(timer);if(drag.rotate){yaw=drag.yaw+dx*.005;pitch=Math.round(Math.max(0,Math.min(60,drag.pitch-dy*.2)));$('pitch').value=String(pitch);$('pitch-value').textContent=`${Math.round(pitch)}°`;uiAttr('pitch','aria-valuetext',`${Math.round(pitch)} degrees`);preview();return}const ground=drag.camera.ground(x,y);center=[drag.center[0]+drag.anchor[0]-ground[0],drag.center[1]+drag.anchor[1]-ground[1]];center[1]=Math.max(-175,Math.min(175,center[1]));preview();return}
  inspectAt(x,y);
 });
@@ -415,12 +416,60 @@ ChartGestures.attach(canvas,{
 canvas.addEventListener('pointerup',endDrag);canvas.addEventListener('pointercancel',endDrag);canvas.addEventListener('lostpointercapture',endDrag);canvas.addEventListener('pointerleave',()=>{$('tooltip').hidden=true});
 canvas.addEventListener('keydown',e=>{const steps={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,1],ArrowDown:[0,-1]};if(steps[e.key]){e.preventDefault();center[0]+=steps[e.key][0]*width/scale*.15;center[1]+=steps[e.key][1]*height/scale*.15;draw();schedule()}else if(e.key==='+'||e.key==='=')zoom(1.5);else if(e.key==='-')zoom(1/1.5);else if(e.key==='Home')fit()});
 $('zoom-in').onclick=()=>zoom(1.5);$('zoom-out').onclick=()=>zoom(1/1.5);$('reset').onclick=fit;$('coverage').onclick=fitCoverage;$('return').onclick=fitCoverage;
+let visibleChart='',routeChart='',routeNotice='',routeLoading=false;
+const routePanel=RoutePanel.create({restore:restoreTrip,fit:fitTrip,show:()=>shell.select('route')});
+function fitTrip(coords){
+ if(!coords?.length)return;
+ const xs=coords.map(p=>p[0]),ys=coords.map(p=>p[1]);
+ const w=Math.min(...xs),e=Math.max(...xs),s=Math.min(...ys),n=Math.max(...ys);
+ const dx=Math.max(.001,(e-w)*.16),dy=Math.max(.0005,(n-s)*.16);
+ shell.onMap();fitBounds([Math.max(-180,w-dx),Math.max(-85,s-dy),Math.min(180,e+dx),Math.min(85,n+dy)]);
+}
+function routeWarning(text=routeNotice){
+ routeNotice=text;
+ const different=routeChart&&visibleChart&&routeChart!==visibleChart;
+ const message=different&&!routeResult?.reference?'The route and this view use different charts. Check the source before comparing.':text;
+ $('route-change').hidden=!message;
+ uiText('route-change',message);
+}
+function restoreTrip(entry){
+ clearRoute();
+ routeMode='manual';routePicking=false;routePoints=entry.coords.map(p=>p.slice());routeChart=entry.chart||'';
+ $('route-clear').disabled=false;$('route-undo').disabled=false;
+ routeWarning(entry.chart&&entry.chart!==(visibleChart||selectedChart)?
+   'Saved on another chart. Check the route on the selected chart.':
+   'Loaded as an editable line. Check the route on the selected chart.');
+ updateManualRoute();fitTrip(routePoints);
+}
+function suspendRoute(){
+ routeRequest++;routeController?.abort();routeController=null;cancelRouteDepth();
+ visibleChart='';routeLoading=false;
+ $('route-context').hidden=true;contextPoint=null;
+ if(!routeMode)return;
+ routeWarning('Chart changed. Route points kept. Checking chart data…');
+ if(routeResult&&routeMode==='automatic')routeResult.reference=true;
+}
+function resumeRoute(){
+ if(!routeMode)return;
+ if(routeMode==='manual'){
+   routeWarning('Chart changed. Points kept. Check the route against the new chart.');
+   if(routeResult)updateManualDepth();
+ }else if(routePoints.length===2){
+   if(routeReverse){routePoints.reverse();routeReverse=false}
+   routePicking=false;$('route-start').setAttribute('aria-pressed','false');
+   calculateRoute(true);
+ }else{
+   routeWarning('Chart changed. Check the route against the new chart.');
+   if(routePoints.length){const point=routePoints[0];routePoints=[];routePick(point)}
+ }
+}
 function routeMessage(message){
  $('route-info').hidden=false;uiText($('route-kind'),routeMode==='manual'?'Manual route':'Automatic route');
  $('route-hint').hidden=routeMode!=='manual';uiText($('route-warning'),routeMode==='manual'?'No hazard or depth check. Not for navigation.':'Experimental · Depth and hazards are not verified. Not for navigation.');
  uiText($('route-status'),message);
 }
 function routeDistance(distance,details=''){
+ routePanel.update(routeResult?.coords,routeChart||visibleChart||selectedChart);
  $('route-distance-value').textContent=distance.toFixed(2);$('route-distance').hidden=false;uiText($('route-meta'),details);$('route-meta').hidden=!details;
 }
 function cancelRouteDepth(){depthRequest++;clearTimeout(depthTimer);depthController?.abort();depthController=null;$('route-depth').hidden=true;$('route-depth').replaceChildren()}
@@ -442,15 +491,19 @@ function updateManualDepth(){
    const lons=coords.map(p=>p[0]),lats=coords.map(p=>p[1]);
    const bbox=ChartRouting.bounds([Math.min(...lons),Math.min(...lats)],[Math.max(...lons),Math.max(...lats)]);
    const data=await loadRouteFeatures(bbox,chart,depthController.signal);
-   if(request===depthRequest&&routeMode==='manual')showRouteDepth(data.features,coords);
+   if(request===depthRequest&&routeMode==='manual'){
+     routeChart=data.chart;routeWarning();
+     routePanel.update(routeResult.coords,routeChart);showRouteDepth(data.features,coords);
+    }
   }catch(e){if(e.name!=='AbortError'&&request===depthRequest){uiText($('route-depth'),'Nearby soundings unavailable; depth unknown.')}}
  },500);
 }
 function clearRoute(){
+ routeChart='';routeLoading=false;routeWarning('');routePanel.clear();
  routeRequest++;routeController?.abort();routeController=null;cancelRouteDepth();routePoints=[];routeResult=null;routePicking=false;routeMode='';routeReverse=false;$('route-start').setAttribute('aria-pressed','false');$('route-manual').setAttribute('aria-pressed','false');$('route-finish').disabled=true;$('route-undo').disabled=true;$('route-clear').disabled=true;$('route-info').hidden=true;$('route-distance').hidden=true;$('route-meta').hidden=true;uiText($('route-status'),'');draw();
 }
 function showRouteContext(x,y){
- if(!meta)return;const point=coord(x,y);if(!point.every(Number.isFinite)||Math.abs(point[1])>80)return;
+ if(!meta)return;const point=coord(x,y);if(!point.every(Number.isFinite)||Math.abs(point[0])>180||Math.abs(point[1])>80)return;
  contextPoint=point;const menu=$('route-context');menu.hidden=false;menu.style.left=`${Math.max(0,Math.min(x,width-menu.offsetWidth))}px`;menu.style.top=`${Math.max(0,Math.min(y,height-menu.offsetHeight))}px`;$('context-start').focus({preventScroll:true});
 }
 document.addEventListener('pointerdown',e=>{if(!$('route-context').contains(e.target))$('route-context').hidden=true});
@@ -474,17 +527,18 @@ $('route-clear').onclick=()=>clearRoute();
 $('route-info-clear').onclick=()=>clearRoute();
 $('route-margin').onchange=()=>{
  if(routeMode!=='automatic'||!routePoints.length)return;
- if(routePoints.length===2){routeResult=null;cancelRouteDepth();$('route-distance').hidden=true;$('route-meta').hidden=true;calculateRoute();return}
+ if(routePoints.length===2){routeResult=null;routePanel.update();cancelRouteDepth();$('route-distance').hidden=true;$('route-meta').hidden=true;calculateRoute();return}
  const point=routePoints[0];routeRequest++;routeController?.abort();routePoints=[];routePicking=true;routePick(point);
 };
 function updateManualRoute(){
  const distance=routePoints.slice(1).reduce((sum,p,i)=>sum+ChartRouting.distanceNm(routePoints[i],p),0);
  routeResult=routePoints.length>1?{coords:routePoints.map(p=>[...p]),distance}:null;
  routeMessage(routePoints.length<2?(routePicking?'Select '+(routePoints.length?'the next':'the first')+' route point on the chart.':'Route has fewer than two points.'):(routePicking?'Select more points or finish.':''));
- $('route-distance').hidden=routePoints.length<2;if(routePoints.length>1)routeDistance(distance);updateManualDepth();draw();
+ $('route-distance').hidden=routePoints.length<2;if(routePoints.length>1)routeDistance(distance);else routePanel.update();updateManualDepth();draw();
 }
 async function routePick(point){
- if(!meta||!point.every(Number.isFinite)||Math.abs(point[1])>80)return;
+ if(!meta||!point.every(Number.isFinite)||Math.abs(point[0])>180||Math.abs(point[1])>(routeMode==='manual'?85:80))return;
+ if(routePoints.length>=ChartVoyages.MAX_POINTS){routeMessage('A maximum of 2,000 points is supported.');return}
  routePoints.push(point);$('route-clear').disabled=false;draw();
  if(routeMode==='manual'){$('route-undo').disabled=false;$('route-finish').disabled=routePoints.length<2;updateManualRoute();return}
  const index=routePoints.length-1,name=(index===0?!routeReverse:routeReverse)?'Start':'Destination',request=++routeRequest;
@@ -507,6 +561,7 @@ async function routePick(point){
  }
 }
 async function loadRouteFeatures(bbox,chart,signal,progress=()=>{}){
+  if(bbox[2]-bbox[0]>4||bbox[3]-bbox[1]>2)throw Error('Chart detail is incomplete for this area; choose another chart or plan shorter legs.');
   let resolvedChart=null,title='',reads=0;const all=[],seen=new Set(),pending=[{box:bbox,depth:0}];
   while(pending.length){
    if(++reads>512)throw Error('Route area requires too many chart reads; plan shorter legs.');
@@ -522,12 +577,15 @@ async function loadRouteFeatures(bbox,chart,signal,progress=()=>{}){
     continue;
    }
    if(data.warnings?.length||!data.features?.length)throw Error('Chart detail is incomplete for this area; choose another chart or plan shorter legs.');
-   for(const f of data.features){const key=JSON.stringify([f.kind,f.type,f.tile,f.label,f.coords]);if(!seen.has(key)){seen.add(key);all.push(f)}}
+   for(const f of data.features){const key=JSON.stringify([f.kind,f.type,f.tile,f.label,f.depth_m,f.coords]);if(!seen.has(key)){seen.add(key);all.push(f)}}
+   if(all.length>150000)throw Error('Route area requires too many chart reads; plan shorter legs.');
    if(pending.length)progress(reads);
   }
   return {features:all,title,chart:resolvedChart};
 }
-async function calculateRoute(){
+async function calculateRoute(changed=false){
+ const reference=changed?routeResult:null;
+ routeLoading=true;
  const request=++routeRequest,chart=selectedChart,points=routePoints.map(p=>[...p]),margin=Number($('route-margin').value);routeController?.abort();routeController=new AbortController();cancelRouteDepth();routeMessage('Reading chart data for the route…');
  try{
   const bbox=ChartRouting.bounds(...points);
@@ -535,8 +593,16 @@ async function calculateRoute(){
   if(request!==routeRequest)return;
   routeMessage('Calculating experimental route…');await new Promise(resolve=>requestAnimationFrame(resolve));if(request!==routeRequest)return;
   routeResult=ChartRouting.buildRoute(data.features,bbox,points[0],points[1],()=>document.createElement('canvas'),margin);
+  routeLoading=false;routeChart=data.chart;
+  routeWarning(changed?'Recalculated on the new chart. Check the updated route.':'');
   routeMessage('');routeDistance(routeResult.distance,`${data.title} · margin ${margin} m · grid ${Math.ceil(routeResult.cell)} m`);showRouteDepth(data.features,routeResult.coords);draw();
- }catch(e){if(e.name==='AbortError'||request!==routeRequest)return;routeResult=null;routeMessage(e.message);draw()}
+ }catch(e){
+  if(e.name==='AbortError'||request!==routeRequest)return;
+  routeLoading=false;routeResult=reference;routeMessage(e.message);
+  if(changed)routeWarning(reference?'Recalculation failed. The dashed line is the previous route.':'Recalculation failed. Start and destination kept.');
+  if(!reference)routePanel.update();
+  draw();
+ }
 }
 function setPerspective(){
  shell.perspective(perspective);
@@ -567,7 +633,7 @@ $('speed-cancel').onclick=()=>speedConfirm.close();
 speedConfirm.addEventListener('close',()=>{if(pendingSpeedLayer)pendingSpeedLayer.focus();pendingSpeedLayer=null});
 new ResizeObserver(()=>{const r=canvas.getBoundingClientRect();width=r.width;height=r.height;resizeCanvas();draw();schedule()}).observe(canvas);
 async function selectChart(id,initial=false){
- clearRoute();
+ suspendRoute();
  photoLayer.clear();
  terrainLayer.clear();
  clearTimeout(overviewPoll);overviewPoll=null;
@@ -578,10 +644,10 @@ async function selectChart(id,initial=false){
   $('limitations').replaceChildren();for(const text of [...meta.limitations,...meta.warnings]){const li=document.createElement('li');uiText(li,text);$('limitations').append(li)}
   const entry=catalog.find(c=>c.id===id);uiText($('chart-support'),id==='auto'?'Automatically selects one supported base chart for this view.':entry?.status==='partial'?'Partial support — see limitations.':'Chart plane · 2D and 3D perspective');
   for(const overlay of catalog.filter(c=>c.role==='overlay'&&c.companion_of===id&&c.status!=='unreadable')){const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.dataset.overlay=overlay.id;input.onchange=()=>{if(input.checked)selectedOverlays.add(overlay.id);else selectedOverlays.delete(overlay.id);schedule(0)};label.append(input,document.createTextNode(overlay.title));$('chart-overlays').append(label)}
-  searchInput.disabled=false;
+  searchInput.disabled=false;resumeRoute();
   if(initial&&initialUrlView){center=initialUrlView.center;scale=initialUrlView.scale;perspective=initialUrlView.perspective;pitch=perspective?initialUrlView.pitch:0;yaw=initialUrlView.yaw;if(perspective)$('pitch').value=String(pitch);viewReady=true;setPerspective();return}
   const b=meta.coverage_bbox,overlaps=previous&&previous[0]<=b[2]&&previous[2]>=b[0]&&previous[1]<=b[3]&&previous[3]>=b[1];if(!initial&&overlaps){draw();schedule(0)}else fit();
- }catch(e){if(generation!==metadataSequence)return;setLoading(false);uiText($('status'),'Could not select chart');uiText('source',e.message);}
+ }catch(e){if(generation!==metadataSequence)return;setLoading(false);if(routeMode)routeWarning('Chart unavailable. Route kept without a new check.');uiText($('status'),'Could not select chart');uiText('source',e.message);}
 }
 $('chart-select').onchange=e=>selectChart(e.target.value);
 (async()=>{try{const response=await fetch('/api/charts');if(!response.ok)throw Error('Could not read chart catalog');const data=await response.json();catalog=data.charts;const select=$('chart-select');select.replaceChildren();const auto=document.createElement('option');auto.value='auto';uiText(auto,'All / Auto');select.append(auto);for(const chart of catalog){const option=document.createElement('option');option.value=chart.id;const suffix=(chart.role==='overlay'?' · supplementary layer':'')+(chart.status==='unreadable'?' · unavailable':'');if(suffix)uiText(option,'{title}'+suffix,{title:chart.title});else option.textContent=chart.title;option.disabled=chart.status==='unreadable'||chart.role==='overlay';select.append(option)}const requested=new URLSearchParams(location.search).get('chart');select.value=[...select.options].some(o=>o.value===requested&&!o.disabled)?requested:'auto';await selectChart(select.value,true)}catch(e){setLoading(false);uiText($('status'),'Startup error');uiText('source',e.message)}})();

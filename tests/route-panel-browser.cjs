@@ -1,0 +1,75 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+const assert=require('node:assert/strict');
+const {run}=require('./fixture.cjs');
+const file=txt=>({name:'route.gpx',mimeType:'application/gpx+xml',buffer:Buffer.from(txt)});
+let refuse=false;
+const changeApi=async(url,route)=>{
+ if(refuse && url.pathname==='/api/features'&&!url.searchParams.has('client')){
+  await route.fulfill({status:422,json:{error:'No detailed chart'}});return true;
+ }
+};
+run(async({page,click,ready,requests})=>{
+ const el=id=>page.locator('#'+id),points=()=>page.evaluate(()=>routePoints);
+ const switchTo=async id=>{
+  await el('layers-tab').click();await el('chart-select').selectOption(id);
+  await page.waitForFunction(()=>!document.getElementById('place-query').disabled);
+  await ready();await el('route-tab').click();
+ };
+ await el('route-tab').click();await el('route-manual').click();
+ await click([18.04,59.045]);await click([18.06,59.055]);await click([18.08,59.045]);
+ const expected=await points();
+ assert.equal(expected.length,3);
+ await switchTo('a');
+ assert.deepEqual(await points(),expected);
+ assert(await page.evaluate(()=>routePicking),'manual plotting remains active on chart change');
+ await el('route-finish').click();await el('route-speed').fill('12');
+ await el('route-legs').locator('summary').click();
+ assert.equal(await el('route-leg-rows').locator('tr').count(),2);
+ assert.match(await el('route-time').innerText(),/0:\d\d h at 12 kn/);
+ await el('route-name').fill('Äng & <sund>');await el('route-save').click();
+ assert.match(await el('voyage-notice').innerText(),/Saved/);
+ await page.waitForFunction(()=>document.getElementById('route-depth').textContent.includes('4.7 m'));
+ await switchTo('b');
+ assert.deepEqual(await points(),expected);
+ await page.waitForFunction(()=>document.getElementById('route-depth').textContent.includes('4.7 m'));
+ assert.match(await el('route-change').innerText(),/Chart changed/);
+ assert(requests.some(r=>r.pathname==='/api/features'&&r.searchParams.get('chart')==='b'&&!r.searchParams.has('client')));
+ const download=page.waitForEvent('download');await el('route-export').click();
+ const stream=await (await download).createReadStream(),parts=[];
+ for await(const part of stream)parts.push(part);
+ const gpx=Buffer.concat(parts).toString('utf8');
+ assert(gpx.includes('Äng &amp; &lt;sund&gt;'));
+ await page.reload();await ready();await el('route-tab').click();
+ await el('route-library').locator('button').first().click();
+ assert.deepEqual(await points(),expected);
+ assert.equal(await el('route-speed').inputValue(),'12');
+ assert.match(await el('route-change').innerText(),/another chart|different charts/);
+ await el('route-file').setInputFiles(file('not xml'));
+ await page.waitForFunction(()=>document.getElementById('voyage-notice').textContent.includes('GPX'));
+ assert.deepEqual(await points(),expected,'invalid GPX leaves route intact');
+ await el('route-clear').click();
+ await el('route-file').setInputFiles(file(gpx));
+ await page.waitForFunction(()=>routePoints.length===3);
+ assert.deepEqual(await points(),expected);
+ assert.equal(await el('route-name').inputValue(),'Äng & <sund>');
+ await el('route-library').locator('.remove').click();await page.keyboard.press('Escape');
+ assert.equal(await el('route-library').locator('li').count(),1);
+ await el('route-library').locator('.remove').click();
+ await page.locator('#remove-saved button[value="remove"]').click();
+ await el('route-library').locator('li').waitFor({state:'detached'});
+ assert.deepEqual(await points(),expected);
+ await el('route-clear').click();await el('reset').click();await ready();
+ await el('route-start').click();
+ await click([18.04,59.045]);await page.waitForFunction(()=>routePicking&&routePoints.length===1);
+ await click([18.065,59.055]);await page.waitForFunction(()=>routeResult?.coords.length>1);
+ const autoPoints=await points();await switchTo('a');
+ await page.waitForFunction(()=>routeChart==='a'&&!routeLoading&&!!routeResult&&!routeResult.reference);
+ assert.match(await el('route-change').innerText(),/Recalculated/);
+ assert.deepEqual(await points(),autoPoints);
+ refuse=true;await switchTo('b');
+ await page.waitForFunction(()=>!routeLoading&&routeResult?.reference===true);
+ assert.match(await el('route-change').innerText(),/dashed line/);
+ assert.deepEqual(await points(),autoPoints);
+ assert(await el('route-depth').isHidden());
+ console.log('Route panel checks passed: Auto and manual changes, failed recalculation, GPX, leg data and local saves');
+},{api:changeApi}).catch(e=>{console.error(e);process.exitCode=1});

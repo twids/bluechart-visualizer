@@ -14,6 +14,8 @@
   <script src="/marks.js" defer></script>
   <script src="/terrain.js" defer></script>
   <script src="/routing.js" defer></script>
+  <script src="/voyages.js" defer></script>
+  <script src="/route-panel.js" defer></script>
   <script src="/shell.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -79,6 +81,51 @@
     </div>
     <div id="panel-route" class="panel" hidden>
   <section id="route-planning"><h2>Route planning</h2><div class="route-actions"><button id="route-start" type="button" aria-pressed="false">Automatic route</button><button id="route-manual" type="button" aria-pressed="false">Plot route</button><button id="route-finish" type="button" disabled>Finish</button><button id="route-undo" type="button" disabled>Undo point</button><button id="route-clear" type="button" disabled>Clear</button></div><label class="route-margin" for="route-margin">Obstacle margin <select id="route-margin"><option value="0">0 m</option><option value="5">5 m</option><option value="10" selected>10 m</option><option value="20">20 m</option><option value="40">40 m</option><option value="100">100 m</option></select></label><p class="muted">For automatic routes, the grid adds extra clearance.</p></section>
+      <section id="route-plan">
+        <h2>Passage plan</h2>
+        <label class="inline-field" for="route-speed">Speed in knots
+          <input type="number" id="route-speed" min="0.1" max="200" step="0.1" value="6" inputmode="decimal" required>
+        </label>
+        <p id="route-totals" class="muted" aria-live="polite"></p>
+        <details id="route-legs" hidden>
+          <summary>Legs and true bearings</summary>
+          <table>
+            <thead><tr><th>Leg</th><th>NM</th><th>°T</th><th>h:min</th></tr></thead>
+            <tbody id="route-leg-rows"></tbody>
+          </table>
+          <div class="row" id="leg-pages" hidden>
+            <button type="button" id="legs-prev" aria-label="Previous legs">←</button>
+            <span id="legs-page"></span>
+            <button type="button" id="legs-next" aria-label="Next legs">→</button>
+          </div>
+        </details>
+        <div class="row">
+          <button type="button" id="route-fit" disabled>Fit route</button>
+          <button type="button" id="route-export" disabled>Export GPX</button>
+        </div>
+      </section>
+      <section>
+        <h2>My routes</h2>
+        <form id="route-save-form">
+          <label for="route-name">Route name</label>
+          <div class="row">
+            <input id="route-name" maxlength="100" autocomplete="off" placeholder="Name this route" required>
+            <button id="route-save" type="submit" class="primary" disabled>Save</button>
+          </div>
+        </form>
+        <div class="row">
+          <button type="button" id="route-import">Import GPX</button>
+          <input id="route-file" type="file" accept=".gpx,application/gpx+xml,application/xml,text/xml" hidden>
+        </div>
+        <div id="import-options" hidden>
+          <label for="import-routes">Choose a route or track</label>
+          <select id="import-routes"></select>
+          <button type="button" id="import-open">Open</button>
+        </div>
+        <p class="muted">Saved in this browser. GPX files are read locally. Loaded routes open as editable lines.</p>
+        <p id="voyage-notice" class="notice" role="status" hidden></p>
+        <ul class="library" id="route-library"></ul>
+      </section>
     </div>
     <div id="panel-photos" class="panel" hidden>
   <section><h2>Harbour photographs</h2><label><input id="show-photos" type="checkbox" checked>Aerial photo locations</label><p id="photo-status" role="status">Photographs appear at camera markers.</p><ul id="photo-list" aria-label="Photographs in this view"></ul></section>
@@ -143,8 +190,10 @@
     <div id="route-info" aria-label="Route information" hidden>
       <div class="route-info-header"><span id="route-kind">Automatic route</span><button id="route-info-clear" type="button" aria-label="Clear route" title="Clear route">×</button></div>
       <div id="route-distance" hidden><strong id="route-distance-value"></strong><span>nautical miles</span></div>
+      <p id="route-time" hidden></p><p id="route-change" hidden></p>
       <p id="route-meta" hidden></p><p id="route-depth" role="status" aria-live="polite" hidden></p><p id="route-status" role="status" aria-live="polite"></p>
       <p id="route-hint" hidden>Drag points to adjust your route.</p>
+      <button id="route-details" type="button" hidden>Route details</button>
       <p id="route-warning">Experimental · Depth and hazards are not verified. Not for navigation.</p>
     </div>
     <div class="map-bottom">
@@ -160,6 +209,11 @@
     <span>WGS 84 · m</span>
   </div>
 </main>
+<dialog id="remove-saved" aria-labelledby="remove-heading">
+  <h2 id="remove-heading">Delete saved route?</h2>
+  <p id="remove-route-name"></p>
+  <form method="dialog" class="row"><button value="cancel" autofocus>Cancel</button><button value="remove">Delete</button></form>
+</dialog>
 <dialog id="speed-confirm" aria-labelledby="speed-confirm-title" aria-describedby="speed-confirm-message"><h2 id="speed-confirm-title"></h2><p id="speed-confirm-message"></p><div class="speed-confirm-actions"><button id="speed-cancel" type="button">Cancel</button><button id="speed-accept" type="button">I understand</button></div></dialog>
 <dialog id="photo-dialog" aria-labelledby="photo-title">
   <div class="photo-header"><h2 id="photo-title">Harbour photograph</h2><button id="photo-close" type="button" aria-label="Close photograph">×</button></div>

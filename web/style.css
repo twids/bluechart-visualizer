@@ -277,3 +277,28 @@ body.map-only{grid-template:"map" minmax(0,1fr) / 100%}
 .map-only .top-bar,.map-only .rail,.map-only aside,.map-only .bottom-bar{display:none}
 .map-only .map-bottom{bottom:calc(var(--inset) + env(safe-area-inset-bottom))}
 .map-only #view-settings{max-height:calc(100dvh - 145px)}
+
+/* Route library, travel time and leg table */
+.inline-field,.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.row{margin-top:10px}
+.row>*{flex:1}
+.row button{flex:1 0 auto}
+.inline-field input{width:93px}
+#route-totals,#route-time{color:var(--accent);font-weight:600;font-variant-numeric:tabular-nums}
+#route-legs table{border-collapse:collapse;width:100%;margin-top:8px;text-align:right;font-size:12px;font-variant-numeric:tabular-nums}
+#route-legs th,#route-legs td{border-bottom:1px solid var(--edge);padding:5px 2px}
+#route-legs tr>:first-child{text-align:left}
+#legs-page{text-align:center;white-space:nowrap;font-size:12px}
+#route-details{font-size:12px;padding:5px 8px;margin-top:8px;background:var(--subtle)}
+#route-change{color:var(--warn);padding:7px;background:var(--warm);border-radius:6px}
+.library{padding:0;list-style:none;margin:12px 0}
+.library li{display:flex;gap:6px;align-items:center;border-top:1px solid var(--edge)}
+.library li button{border:0;padding:9px 5px}
+.library li button:first-child{display:block;flex:1;text-align:left;overflow-wrap:anywhere}
+.library li small{display:block;font-weight:400;margin-top:3px}
+.library .remove{color:var(--warn);font-size:18px;width:32px}
+#import-options{margin:12px 0}
+#import-options select{margin:8px 0}
+#remove-saved{width:min(360px,92vw)}
+#remove-saved .row{margin-top:18px}
+#remove-saved button[value=remove]{color:var(--warn);background:var(--warm)}
