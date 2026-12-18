@@ -18,6 +18,10 @@
   <script src="/route-panel.js" defer></script>
   <script src="/places.js" defer></script>
   <script src="/place-panel.js" defer></script>
+  <script src="/measure.js" defer></script>
+  <script src="/compare.js" defer></script>
+  <script src="/profile-data.js" defer></script>
+  <script src="/profile.js" defer></script>
   <script src="/shell.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -53,6 +57,7 @@
   <button type="button" id="route-tab" data-panel="route" aria-controls="panel-route" aria-expanded="false" data-icon="route">Routes</button>
   <button type="button" id="places-tab" data-panel="places" aria-controls="panel-places" aria-expanded="false" data-icon="star">Places</button>
   <button type="button" id="photos-tab" data-panel="photos" aria-controls="panel-photos" aria-expanded="false" data-icon="camera">Photos</button>
+  <button type="button" id="tools-tab" data-panel="tools" aria-controls="panel-tools" aria-expanded="false" data-icon="tools">Tools</button>
   <button type="button" id="about-tab" data-panel="about" aria-controls="panel-about" aria-expanded="false" data-icon="info">Info</button>
 </nav>
 <aside id="sidebar" aria-label="Chart tools">
@@ -84,6 +89,7 @@
     </div>
     <div id="panel-route" class="panel" hidden>
   <section id="route-planning"><h2>Route planning</h2><div class="route-actions"><button id="route-start" type="button" aria-pressed="false">Automatic route</button><button id="route-manual" type="button" aria-pressed="false">Plot route</button><button id="route-finish" type="button" disabled>Finish</button><button id="route-undo" type="button" disabled>Undo point</button><button id="route-clear" type="button" disabled>Clear</button></div><label class="route-margin" for="route-margin">Obstacle margin <select id="route-margin"><option value="0">0 m</option><option value="5">5 m</option><option value="10" selected>10 m</option><option value="20">20 m</option><option value="40">40 m</option><option value="100">100 m</option></select></label><p class="muted">For automatic routes, the grid adds extra clearance.</p></section>
+      <button type="button" id="route-resume" hidden>Resume plotting</button>
       <section id="route-plan">
         <h2>Passage plan</h2>
         <label class="inline-field" for="route-speed">Speed in knots
@@ -106,6 +112,7 @@
           <button type="button" id="route-fit" disabled>Fit route</button>
           <button type="button" id="route-export" disabled>Export GPX</button>
         </div>
+        <div class="row"><button id="open-profile" type="button" disabled>Depth profile</button></div>
       </section>
       <section>
         <h2>My routes</h2>
@@ -159,6 +166,22 @@
     </div>
     <div id="panel-photos" class="panel" hidden>
   <section><h2>Harbour photographs</h2><label><input id="show-photos" type="checkbox" checked>Aerial photo locations</label><p id="photo-status" role="status">Photographs appear at camera markers.</p><ul id="photo-list" aria-label="Photographs in this view"></ul></section>
+    </div>
+    <div id="panel-tools" class="panel" hidden>
+      <section>
+        <h2>Measure</h2>
+        <button id="measure-start" type="button" aria-pressed="false">Measure distance</button>
+        <div id="measure-summary" role="status" hidden></div>
+        <p class="muted">Pick points to measure distance and true bearing. The route stays in place.</p>
+      </section>
+      <section>
+        <h2>Compare charts</h2>
+        <label for="compare-chart">Right side</label>
+        <select id="compare-chart" disabled></select>
+        <button id="compare-start" type="button" aria-pressed="false" disabled>Compare in 2D</button>
+        <p class="muted">Drag the divider to compare the same area on two vector charts.</p>
+        <p id="compare-status" class="notice" role="status"></p>
+      </section>
     </div>
     <div id="panel-about" class="panel" hidden>
   <section><h2>Chart source</h2><p id="source">User-supplied chart</p><p class="muted">Experimental rendering</p><details><summary>Support & limitations</summary><ul id="limitations"></ul><p>Symbols are simplified. Light sectors and full chart attributes are not displayed. Depth-area colors have no verified depth legend.</p></details></section>
@@ -218,6 +241,18 @@
     <div id="tooltip" role="tooltip" hidden></div>
     <div id="route-context" aria-label="Map actions" hidden><button id="context-start" type="button">Set route start here</button><button id="context-end" type="button">Set route destination here</button><button id="context-pin" type="button">Save this place</button></div>
     <div id="pin-markers" hidden></div>
+    <div id="measure-bar" hidden>
+      <span id="measure-text" aria-live="polite"></span>
+      <button type="button" id="measure-undo">Undo</button>
+      <button type="button" id="measure-finish">Finish</button>
+      <button type="button" id="measure-clear">Clear</button>
+    </div>
+    <div id="compare-overlay" hidden>
+      <span id="compare-left"></span><span id="compare-right"></span>
+      <div id="compare-line" aria-hidden="true"></div>
+      <input id="compare-split" aria-label="Chart divider" type="range" min="0" max="100" step="1" value="50">
+      <button id="compare-close" type="button" class="icon" aria-label="Stop comparing" data-icon="close"></button>
+    </div>
     <div id="pin-prompt" hidden><span>Choose a point on the chart</span><button type="button" id="cancel-pin">Cancel</button></div>
     <section id="place-card" aria-labelledby="selected-name" hidden>
       <div class="panel-heading">
@@ -241,8 +276,29 @@
       <p id="route-meta" hidden></p><p id="route-depth" role="status" aria-live="polite" hidden></p><p id="route-status" role="status" aria-live="polite"></p>
       <p id="route-hint" hidden>Drag points to adjust your route.</p>
       <button id="route-details" type="button" hidden>Route details</button>
+      <button id="route-profile" type="button" hidden>Depth profile</button>
       <p id="route-warning">Experimental · Depth and hazards are not verified. Not for navigation.</p>
     </div>
+    <div id="profile-target" hidden></div>
+    <section id="profile" aria-labelledby="profile-title" hidden>
+      <div class="panel-heading">
+        <h2 id="profile-title">Depth profile</h2>
+        <div class="profile-legend"><span>Model</span><span>Soundings</span></div>
+        <button type="button" id="profile-close" class="icon" aria-label="Close depth profile" data-icon="close"></button>
+      </div>
+      <p id="profile-status" role="status"></p>
+      <div id="profile-chart">
+        <svg id="profile-graph" role="img" aria-label="Depth in metres against distance in nautical miles"></svg>
+        <input type="range" id="profile-cursor" aria-label="Position along route" min="0" max="1000" step="1" value="0">
+      </div>
+      <div class="profile-readout">
+        <strong id="profile-distance"></strong>
+        <span id="profile-model"></span>
+        <span id="profile-sounding"></span>
+        <button id="profile-locate" type="button">Centre</button>
+      </div>
+      <p class="muted">Chart soundings within 50 m of the route. Gaps are unknown. No minimum depth or safe passage is implied.</p>
+    </section>
     <div class="map-bottom">
       <span id="scale" title="Scale at the bottom of the view"></span>
       <p id="terrain-status" role="status" hidden>Heights come from chart DEM where available.</p>

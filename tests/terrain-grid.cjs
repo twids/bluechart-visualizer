@@ -2,6 +2,7 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {Camera}=require('../web/view.js');
+const {along}=require('../web/terrain-grid.js');
 const {plan,valid,sample,mercator,latitude,LIMIT}=require('../web/terrain-grid.js');
 const center=[18,mercator(59)];
 const options={width:1620,height:940,scale:26000,pitch:45,center};
@@ -30,6 +31,13 @@ for(const [width,height] of [[320,740],[1640,900],[2500,480],[1200,1200]]) {
  }
 }
 const data={bounds:[0,0,1,1],width:2,height:2,elevations_m:[1,3,-1,-3]};
+const transect=Array.from({length:600},(_,i)=>({coord:[10+i*.0017,59+Math.cos(i/145)*.2]}));
+const routeTiles=along(transect);
+assert(routeTiles.length<=20);
+assert.equal(routeTiles.flatMap(t=>t.samples).length,600);
+for(const tile of routeTiles)for(const {coord:[x,y]} of tile.samples){
+ const [w,s,e,n]=tile.bounds;assert(w<=x&&x<=e&&s<=y&&y<=n);
+}
 assert(valid(data));
 assert.equal(sample(data,.5,.5),0);
 assert(Math.abs(sample(data,.3,1)-1.6)<1e-12);

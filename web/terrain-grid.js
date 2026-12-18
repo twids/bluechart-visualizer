@@ -46,6 +46,28 @@ const TerrainGrid = (() => {
     }
     return [];
   }
+  // Use the same geographic grid for a depth transect, even in 2D. Only
+  // request cells that actually contain a sample, avoiding a large rectangle
+  // for a long diagonal or winding route.
+  function along(samples,limit=20) {
+    for(let level=15;level>=0;level--){
+      const tiles=new Map(),side=360/2**level;
+      const index=n=>clamp(Math.floor((n+180)/side),0,2**level-1);
+      for(const sample of samples){
+        const [lon,lat]=sample.coord;
+        const i=index(lon),j=index(mercator(lat)),x=i*side-180,y=j*side-180;
+        const key=[level,i,j,65].join('/');
+        if(!tiles.has(key)){
+          const bounds=[x,Math.max(-85,latitude(y)),x+side,Math.min(85,latitude(y+side))];
+          tiles.set(key,{key,bounds,level,i,j,size:65,samples:[]});
+        }
+        tiles.get(key).samples.push(sample);
+        if(tiles.size>limit)break;
+      }
+      if(tiles.size<=limit)return [...tiles.values()];
+    }
+    return [];
+  }
   function valid(grid) {
     const {bounds:b, width:w, height:h, elevations_m:a} = grid;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) &&
@@ -129,6 +151,6 @@ const TerrainGrid = (() => {
     }
     return {canvas,at,side,pad:pad/length,span:size/length};
   }
-  return {plan,valid,sample,mask,metres,mercator,latitude,LIMIT};
+  return {plan,along,valid,sample,mask,metres,mercator,latitude,LIMIT};
 })();
 if(typeof module!=='undefined')module.exports=TerrainGrid;

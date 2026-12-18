@@ -185,7 +185,31 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   coverage.onchange=()=>redraw();
   toggle.onchange=()=>{configure({view:mode});saveView();if(chart)load(chart);redraw()};
   configure();
-  return {load,draw,clear,cancel,configure,state,
+  async function transect(id,positions,signal) {
+    const points=positions.map(sample=>({...sample,depth:null}));
+    const tiles=TerrainGrid.along(points);
+    let spacing=0;
+    async function worker(){
+      while(tiles.length&&!signal.aborted){
+        const tile=tiles.shift();
+        try{
+          const data=await read(id,tile,signal);
+          if(!data.available)continue;
+          const [w,s,e,n]=data.bounds;
+          spacing=Math.max(spacing,...(data.source_spacing_m||[]).filter(Number.isFinite),
+            TerrainGrid.metres((s+n)/2)*(e-w)/(data.width-1),111320*(n-s)/(data.height-1));
+          for(const sample of tile.samples){
+            const z=TerrainGrid.sample(data,...sample.coord);
+            // Positive terrain is not a water depth. Leave breaks in the line.
+            if(z!==null&&z<0)sample.depth=-z;
+          }
+        }catch(e){if(signal.aborted)throw e}
+      }
+    }
+    await Promise.all([worker(),worker()]);
+    return {points,spacing};
+  }
+  return {load,draw,clear,cancel,configure,state,transect,
     symbol:f=>marks.get(f),
     offset:(p,anchor)=>visible?renderer.offset(p,anchor):0,
     pick:(x,y)=>visible?renderer.pick(x,y):null,
