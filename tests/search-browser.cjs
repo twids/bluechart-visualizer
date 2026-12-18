@@ -58,6 +58,7 @@ const server=http.createServer((req,res)=>{
   await page.locator('#chart-select').selectOption('auto');await page.waitForFunction(()=>!document.getElementById('place-query').disabled);
   await input.fill('oste');await page.locator('#search-results').getByRole('option').first().waitFor();assert.equal(searches.at(-1).chart,'auto');
   assert.match(await page.locator('#search-status').innerText(),/Index unavailable/);
+  assert.equal(searches.filter(s=>s.q==='oste'&&s.chart==='auto').length,2,'partial replies must be retried');
   await input.press('ArrowUp');assert.equal(await page.locator('#search-results').getByRole('option').last().getAttribute('aria-selected'),'true');
   await input.press('Enter');assert.equal(await page.locator('#chart-select').inputValue(),'auto');assert.equal(await page.locator('#search-marker').innerText(),'Östergården');
   await input.fill('none');await page.waitForFunction(()=>document.getElementById('search-status').textContent==='No matching places.');
@@ -71,13 +72,20 @@ const server=http.createServer((req,res)=>{
   assert.equal(await input.inputValue(),'');assert.equal(await page.locator('#search-results').getByRole('option').count(),0);assert.equal(await page.locator('#search-marker').isVisible(),false);
   assert.equal(await page.locator('#view-3d').getAttribute('aria-pressed'),'true','chart changes retain perspective');
   await input.fill('oste');await page.locator('#search-results').getByRole('option').first().waitFor();await input.press('Escape');
+  assert.deepEqual(searches.at(-1),{q:'oste',chart:'second'});
+  const cachedCount=searches.length;
   assert.equal(await input.getAttribute('aria-expanded'),'false');assert.equal(await input.inputValue(),'oste');await input.press('Escape');assert.equal(await input.inputValue(),'');
-  await input.fill('oste');await page.locator('#search-results').getByRole('option').first().waitFor();await page.locator('#search-results').getByRole('option').first().click();assert.equal(await page.locator('#search-marker').isVisible(),true);
+  assert.equal(await input.evaluate(el=>{
+   el.value='oste';el.dispatchEvent(new Event('input'));
+   return el.getAttribute('aria-expanded');
+  }),'true','a complete repeat query opens synchronously');
+  await page.locator('#search-results').getByRole('option').first().click();assert.equal(await page.locator('#search-marker').isVisible(),true);
   assert.equal(await page.locator('#view-3d').getAttribute('aria-pressed'),'true','place selection retains perspective');
   const markerError=await page.evaluate(()=>{const p=screen(searchPlace.coordinates),el=document.getElementById('search-marker');return Math.hypot(p[0]-parseFloat(el.style.left),p[1]-parseFloat(el.style.top))});
   assert(markerError<.01,'search marker follows the perspective camera');
   await input.fill('oste');await input.press('Enter');
   await page.locator('#full-search-results button').first().waitFor();
+  assert.equal(searches.length,cachedCount,'live suggestions and the full results reuse a complete response');
   assert.equal(await page.locator('#search-suggestions').isVisible(),false);
   assert.equal(await page.locator('#chart-settings').isVisible(),false);
   await page.locator('#full-search-results button').last().click();
@@ -92,6 +100,12 @@ const server=http.createServer((req,res)=>{
   assert.equal(await page.getByRole('button',{name:'View aerial photos of Östergård',exact:true}).evaluate(el=>el===document.activeElement),true);
   await page.getByRole('button',{name:'Back to chart settings'}).click();
   assert.equal(await page.locator('#chart-settings').isVisible(),true);
+  await page.evaluate(()=>{for(const entry of recentSearches.values())entry.until=0});
+  await input.fill('oste');await page.locator('#search-results').getByRole('option').first().waitFor();
+  assert.equal(searches.length,cachedCount+1,'an expired result is fetched again');
+  await input.fill('59.42, 18.17');
+  assert.equal(await input.getAttribute('aria-expanded'),'true','coordinates appear immediately');
+  assert.equal(searches.length,cachedCount+1);
   await input.fill('none');await input.press('Enter');
   await page.waitForFunction(()=>document.getElementById('results-summary').textContent==='No matching places.');
   await input.fill('error');await page.getByRole('button',{name:'Search',exact:true}).click();

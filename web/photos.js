@@ -38,7 +38,14 @@ const ChartPhotos={create({map,screen,getBounds}){
  dialog.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'&&active>0){e.preventDefault();show(active-1)}if(e.key==='ArrowRight'&&active<group.length-1){e.preventDefault();show(active+1)}});
  function draw(){
   markers.hidden=!toggle.checked;
-  for(const node of markers.children){const [x,y]=screen(node.photo.coordinates);node.hidden=!Number.isFinite(x)||x<14||x>map.clientWidth-14||y<14||y>map.clientHeight-14;node.style.left=`${x}px`;node.style.top=`${y}px`}
+  if(markers.hidden||!markers.childElementCount)return;
+  // Read layout once before repositioning the markers.
+  const w=map.clientWidth,h=map.clientHeight;
+  for(const node of markers.children){
+   const [x,y]=screen(node.photo.coordinates);
+   node.hidden=!Number.isFinite(x)||x<14||x>w-14||y<14||y>h-14;
+   if(!node.hidden){node.style.left=`${x}px`;node.style.top=`${y}px`}
+  }
  }
  function render(){
   markers.replaceChildren();list.replaceChildren();groups=[];

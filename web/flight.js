@@ -1,23 +1,27 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 'use strict';
 // An illustrative camera preview. Playback time is independent of trip speed.
-const ChartFlight={create({camera,project,onEnter,onExit,apply,refresh,ready}){
+const ChartFlight={create({camera,project,onEnter,onExit,onPause,apply,refresh,ready}){
   const $=id=>document.getElementById(id);
   const bar=$('flight'),range=$('flight-position'),toggle=$('flight-play'),marker=$('flight-marker');
   const {set,attr}=ChartI18n;
   let track=null,saved=null,playing=false,progress=0,frame=null,last=0;
-  let heading=0,lastRead=null,forceRead=false,look=0,duration=0;
+  let heading=0,lastRead=null,forceRead=false,look=0,duration=0,nextFrame=0,lastState='';
   function bind(points){
     if(saved)stop();
     track=points?.length>1&&points.length<=ChartVoyages.MAX_POINTS?ChartProfileData.track(points):null;
     $('route-fly').hidden=$('flight-start').disabled=!track?.nm;
   }
   function status(){
-    set(toggle,playing?'Pause':progress>=1?'Replay':'Play');
-    toggle.setAttribute('aria-pressed',String(playing));
+    const state=playing?'Pause':progress>=1?'Replay':'Play';
+    if(state!==lastState){
+      lastState=state;set(toggle,state);toggle.setAttribute('aria-pressed',String(playing));
+    }
     range.value=String(Math.round(progress*10000));
     const distance=(progress*track.nm).toFixed(2)+' / '+track.nm.toFixed(2)+' NM';
-    $('flight-distance').textContent=distance;attr(range,'aria-valuetext',distance);
+    if($('flight-distance').textContent!==distance){
+      $('flight-distance').textContent=distance;attr(range,'aria-valuetext',distance);
+    }
   }
   function place(){
     if(!saved)return;
@@ -40,7 +44,7 @@ const ChartFlight={create({camera,project,onEnter,onExit,apply,refresh,ready}){
     const center=[ground[0]+Math.sin(heading)*offset,ground[1]+Math.cos(heading)*offset];
     const scale=Math.min(1400000,Math.max(3,unit*c.height/look));
     apply({center,scale,yaw:heading});
-    place();status();
+    status();
     const moved=!lastRead||Math.hypot(center[0]-lastRead.center[0],center[1]-lastRead.center[1])*scale>Math.min(c.height,c.width)*.14;
     if(moved||!lastRead||Math.abs(lastRead.yaw-heading)>.18||snap)forceRead=true;
     if(forceRead&&(ready()||snap)){
@@ -50,7 +54,8 @@ const ChartFlight={create({camera,project,onEnter,onExit,apply,refresh,ready}){
   function tick(now){
     if(!playing||!saved)return;
     frame=requestAnimationFrame(tick);
-    if(now-last<33)return;
+    if(now+1<nextFrame)return;
+    nextFrame=Math.max(nextFrame+1000/60,now);
     const dt=Math.max(0,Math.min(.15,(now-last)/1000));
     last=now;
     // Keep an uninitialised chart and a pending jump out of the animation.
@@ -59,14 +64,16 @@ const ChartFlight={create({camera,project,onEnter,onExit,apply,refresh,ready}){
     pose(dt);
     if(progress>=1)pause();
   }
-  function pause(){
+  function pause(refine=true){
     if(!saved)return;
+    const wasPlaying=playing;
     playing=false;cancelAnimationFrame(frame);frame=null;status();
+    if(wasPlaying&&refine)onPause();
   }
   function play(){
     if(!saved||playing)return;
     if(progress>=1){progress=0;pose(0,true)}
-    playing=true;last=performance.now();status();
+    playing=true;last=nextFrame=performance.now();status();
     frame=requestAnimationFrame(tick);
   }
   function start(){
@@ -80,14 +87,14 @@ const ChartFlight={create({camera,project,onEnter,onExit,apply,refresh,ready}){
   }
   function stop(restore=true){
     if(!saved)return;
-    pause();const original=saved;saved=null;lastRead=null;
+    pause(false);const original=saved;saved=null;lastRead=null;
     bar.hidden=true;marker.hidden=true;
     onExit(restore?original:null);
   }
   $('route-fly').onclick=$('flight-start').onclick=start;
   $('flight-stop').onclick=()=>stop();
   toggle.onclick=()=>playing?pause():play();
-  range.oninput=()=>{progress=range.valueAsNumber/10000;pause();pose(0,true)};
+  range.oninput=()=>{progress=range.valueAsNumber/10000;pause(false);pose(0,true)};
   document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()});
   document.addEventListener('keydown',e=>{
     if(!saved||document.querySelector('dialog[open]'))return;
@@ -104,5 +111,5 @@ const ChartFlight={create({camera,project,onEnter,onExit,apply,refresh,ready}){
     $(id).addEventListener('pointerdown',takeControl,true);
     $(id).addEventListener('click',takeControl,true);
   }
-  return {bind,stop,place,get active(){return !!saved}};
+  return {bind,stop,place,get active(){return !!saved},get playing(){return playing}};
 }};

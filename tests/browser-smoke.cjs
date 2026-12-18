@@ -9,7 +9,23 @@ const fs = require('node:fs');
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  const requests=[];page.on('request',r=>requests.push(r.url()));
  const base=process.env.BLUECHART_URL||'http://127.0.0.1:8765';
- async function action(fn){const response=page.waitForResponse(r=>r.url().includes('/api/features')&&r.status()===200);await fn();const result=await response;await result.finished();await page.waitForFunction(()=>document.getElementById('status').textContent!=='Reading chart tiles…');return new URL(result.url()).searchParams.get('bbox')}
+ // A superseded response can have HTTP headers while its body is aborted.
+ // Match the request that actually painted this generation of the chart.
+ const completed=new Map();
+ page.on('response',response=>{
+  const u=new URL(response.url()),p=u.searchParams;
+  if(u.pathname==='/api/features'&&response.ok()&&!p.has('prefetch')){
+   completed.set(p.get('client')+'-'+p.get('generation'),p.get('bbox'));
+  }
+ });
+ async function action(fn){
+  const before=await page.evaluate(()=>typeof sequence==='number'?sequence:0);
+  await fn();
+  const key=await page.waitForFunction(prev=>sequence>prev&&document.getElementById('chart').getAttribute('aria-busy')==='false'&&clientId+'-'+sequence,before);
+  const bbox=completed.get(await key.jsonValue());
+  assert(bbox,'Expected a successful response for the active view');
+  return bbox;
+ }
  const initialBBox=await action(()=>page.goto(base));
  await page.waitForFunction(()=>document.getElementById('stats').textContent.includes('features'));
  const initial=await page.locator('#detail').innerText();

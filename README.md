@@ -72,6 +72,12 @@ bottom toolbar opens a sheet that you can raise, lower or close. On larger scree
 select the active tab to collapse its panel. Full screen also works as a map-only
 layout when the browser's fullscreen API is unavailable.
 
+Zoom buttons and keyboard commands start a read immediately. A wheel gesture
+keeps the location under the pointer fixed and combines closely spaced events.
+During movement and route playback, some labels and contours are temporarily
+hidden. Stop or pause for the full view and feature inspection. The loading
+indicator appears only for reads lasting more than 160 ms.
+
 Switch between English and Swedish or between day and night colours in the header.
 Those preferences use browser storage. The current view URL includes the chart,
 centre, scale and orientation, plus 3D mode and exaggeration when enabled.
@@ -173,6 +179,11 @@ and substrings. Matching names within 150 m of a group representative can be
 expanded in the full results. Each alternative retains its own chart and photos.
 Up to 20 groups are shown.
 
+Suggestions start after a 120 ms typing pause. Enter and coordinates bypass
+that delay. The current tab reuses up to 32 successful searches for two
+minutes, scoped to the selected chart. Warnings and errors always prompt a
+fresh lookup the next time you search.
+
 Coordinates use latitude first, for example `59.5, 18.2`, `59,5; 18,2` or
 `59° 30′ N 18° 12′ E`. Coordinate input is parsed in the browser. **Places**
 shows up to 12 recent selections and saved pins. Use **Drop a pin** or the map
@@ -222,6 +233,20 @@ At most two map jobs run concurrently. Cache locks cover lookups and insertion,
 not entire decodes. Superseded jobs are checked while queued and during decoding.
 Broad views use spatially indexed SQLite overview caches with three land-outline levels.
 Missing or invalid overview caches are built in the background at startup and become available when complete. Broad views show a warning while a cache is unavailable; check server logs if building fails.
+
+The background worker prepares compact outlines at levels 13 and 15 for the
+default chart. Prepared rows share a 12 MiB memory limit. A cold read uses
+the SQLite window query immediately. Level 17 always uses SQLite. The
+`stats.overview_memory` flag identifies responses using prepared rows.
+Versioned browser scripts and styles can be cached privately. HTML, API
+responses, chart images and unversioned assets use `Cache-Control: no-store`.
+
+After a pan at a detailed scale, the viewer can warm one narrow strip ahead
+of the current view. It requests at most 48 subdivisions when both map workers
+are free. The 2D preview uses only polygons. In 3D only the next elevation tile
+needs to travel to the browser. Background reads never change Auto selection,
+route checks or the current view statistics. A new view cancels this work.
+Lookahead is disabled for hidden tabs, data saver and reported 2G connections.
 
 ## Read API
 
@@ -277,6 +302,11 @@ running viewer. For a known view with DEM, set `BLUECHART_URL` to a shared 3D
 view URL and run `node tests/relief-smoke.cjs`. For coverage with DEM, aerial
 imagery and two base charts, run `node tests/explore-smoke.cjs`. Those two tests
 save private captures under `artifacts/` only when `BLUECHART_CAPTURE=1`.
+Use the same detailed view with `node tests/performance-smoke.cjs` to measure
+initial and repeat loads, zoom, first relief, settled pans and camera updates
+during route playback. Set `BLUECHART_PLACE` to a matching name to measure
+suggestions too. Compare runs at the same location on the same hardware.
+Timing differences alone do not fail this test.
 The default Rust suite uses synthetic data. A separate local regression test
 requires the private Norden chart. Set `BLUECHART_NORDEN_SAMPLE` to its path
 and run `cargo test --release --locked norden_subdivision_regression -- --ignored`.

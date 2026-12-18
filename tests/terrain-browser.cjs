@@ -133,7 +133,15 @@ async function capture(page, name) {
 
 async function check(page, base, webgl) {
   const status = page.locator('#terrain-status');
-  let release;
+  if(webgl)await page.addInitScript(()=>{
+    const original=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(type,options){
+      const gl=original.apply(this,arguments);
+      if(type==='webgl2'&&options?.premultipliedAlpha)window.contextLoss=gl?.getExtension('WEBGL_lose_context');
+      return gl;
+    };
+  });
+  let release,terrainRequests=0;
   const pending = new Promise(resolve => { release = resolve; });
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -141,7 +149,7 @@ async function check(page, base, webgl) {
       errors.push('Unexpected request outside fixture: '+url.origin);
       return route.abort();
     }
-    if (webgl && url.pathname === '/api/terrain') await pending;
+    if (webgl && url.pathname === '/api/terrain' && ++terrainRequests>2) await pending;
     return route.continue();
   });
   page.on('pageerror', e => errors.push(e.message));
@@ -151,7 +159,8 @@ async function check(page, base, webgl) {
     await page.goto(base+'/?lon=18&lat=59&scale=40000&chart=dem&view=3d&pitch=45&yaw=0');
     assert.equal(await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2')), webgl,
       'expected browser context availability');
-    if (webgl) await page.locator('#terrain-status[aria-busy="true"]').waitFor({state:'attached'});
+    if (webgl) await page.waitForFunction(()=>document.getElementById('chart').dataset.renderer==='webgl'&&
+      document.getElementById('terrain-status').getAttribute('aria-busy')==='true');
   } finally { release(); }
   if (!webgl) {
     await settled(page,'flat','unavailable');
@@ -164,6 +173,14 @@ async function check(page, base, webgl) {
   assert.match(await status.textContent(), /DEM/);
   assert.ok(reads.length > 0 && reads.every(r => r.chart === 'dem'));
   const firstReads = reads.length;
+  await page.evaluate(()=>{
+    const make=TerrainGrid.mask;
+    window.maskBuilds=0;
+    TerrainGrid.mask=(...args)=>{window.maskBuilds++;return make(...args)};
+    schedule(0);
+  });
+  await settled(page,'webgl','partial');
+  assert.equal(await page.evaluate(()=>maskBuilds),0,'fresh feature objects reuse identical terrain meshes');
   assert.equal(await page.locator('#mode-surface').getAttribute('aria-pressed'),'true');
   await checkIsland(page);
   const hill = await sample(page,-365,-115,40);
@@ -186,6 +203,7 @@ async function check(page, base, webgl) {
   await checkIsland(page);
   await relief.check();
   await settled(page,'webgl','partial');
+  assert(await page.evaluate(()=>maskBuilds>0),'discarded meshes must be rebuilt');
   assert.equal(reads.length, firstReads, 're-enabling relief reuses cached tiles');
   const height = page.locator('#height-scale');
   await height.press(await height.inputValue() === '1' ? 'End' : 'Home');
@@ -214,14 +232,23 @@ async function check(page, base, webgl) {
   await page.mouse.down({button:'right'});
   assert.equal(await page.locator('#view-settings').isHidden(),true,'dragging the map dismisses settings');
   await page.mouse.move(start.left+116,start.top,{steps:4});
+  await page.waitForFunction(()=>document.getElementById('chart').dataset.quality==='moving');
   await page.mouse.up({button:'right'});
   await page.waitForFunction(() => Math.abs(Number(new URL(location.href).searchParams.get('yaw'))) > .05);
   await settled(page,'webgl','partial');
+  assert.equal(await page.locator('#chart').getAttribute('data-quality'),'full');
   await page.locator('#north').click();
   await page.waitForFunction(() => new URL(location.href).searchParams.get('yaw') === '0');
   await settled(page,'webgl','partial');
   await page.locator('#mode-surface').click();
   await settled(page,'webgl','partial');
+  await checkIsland(page);
+  const beforeLoss=reads.length;
+  await page.evaluate(()=>window.contextLoss.loseContext());
+  await settled(page,'flat','unavailable');
+  await page.evaluate(()=>window.contextLoss.restoreContext());
+  await settled(page,'webgl','partial');
+  assert.equal(reads.length,beforeLoss,'restore rebuilds the scene from cached grids without a pan');
   await checkIsland(page);
   await page.locator('#chart-select').selectOption('blank');
   await settled(page,'flat','none');
@@ -246,6 +273,14 @@ async function main() {
         try {
           await check(page,base,webgl);
           assert.deepEqual(errors,[]);
+          if(webgl){
+            const stale=await browser.newPage();
+            await stale.route('**/relief.js',route=>route.fulfill({status:404}));
+            await stale.goto(base+'/?lon=18&lat=59&scale=40000&chart=dem&view=3d&pitch=45&yaw=0');
+            await settled(stale,'flat','unavailable');
+            assert.match(await stale.locator('#terrain-status').textContent(),/Reload the page/);
+            await stale.close();
+          }
         } catch (error) {
           console.error({webgl, errors, requests:reads.length, state:await page.evaluate(() => ({
             chart:document.getElementById('status')?.textContent,

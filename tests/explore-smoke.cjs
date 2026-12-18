@@ -42,7 +42,7 @@ url.searchParams.set('yaw','0');
   assert(files.length>0&&files.length<=96);
   await capture('imagery');
   await el('view-3d').click();
-  await page.waitForFunction(()=>terrainLayer.visible&&document.getElementById('imagery-status').getAttribute('aria-busy')==='false');
+  await page.waitForFunction(()=>terrainLayer.visible&&document.getElementById('terrain-status').getAttribute('aria-busy')==='false'&&document.getElementById('imagery-status').getAttribute('aria-busy')==='false');
   await capture('surface');
   await el('imagery-on').uncheck();
   await el('tools-tab').click();await el('compare-start').click();

@@ -11,8 +11,10 @@ run(async({page,click,ready})=>{
  assert.equal(start.routePoints.length,3);
  await el('route-fly').click();
  await page.waitForFunction(()=>+document.getElementById('flight-position').value>20);
+ assert.equal(await el('chart').getAttribute('data-quality'),'moving');
  await el('flight-play').click();const pos=await el('flight-position').inputValue();
  await page.waitForTimeout(140);assert.equal(await el('flight-position').inputValue(),pos);
+ assert.equal(await el('chart').getAttribute('data-quality'),'full','pause must restore chart detail');
  assert.equal(await el('flight-play').textContent(),'Play');assert(await el('flight-marker').isVisible());
  const first=await state();
  assert.equal(first.perspective,true);assert.equal(first.pitch,53);

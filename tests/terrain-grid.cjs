@@ -31,6 +31,16 @@ for(const [width,height] of [[320,740],[1640,900],[2500,480],[1200,1200]]) {
  }
 }
 const data={bounds:[0,0,1,1],width:2,height:2,elevations_m:[1,3,-1,-3]};
+const {sameMask}=require('../web/terrain-grid.js');
+const area=(x,type=0x10101)=>({kind:'polygon',type,projected:[[x,.3],[x+.01,.4],[x,.5]]});
+const coast=[area(.3),area(.6,0x10302)];
+const same=(a,b)=>sameMask(a,b,data.bounds,384);
+assert(same(coast,structuredClone(coast)),'a new JSON payload can project to the same coast');
+assert(same(coast,[...coast,area(1.2),area(.3,0x1050e)]),'unrelated features do not invalidate a tile');
+assert(!same(coast,[...coast,area(1.02)]),'padding is needed for edge slopes');
+assert(!same(coast,[...coast].reverse()),'order affects the painted coastline');
+assert(!same(coast,[area(.3),area(.6,0x10301)]),'tidal colours are part of the mask');
+assert(!same(coast,[area(.3000001),area(.6,0x10302)]),'even small changes to islands invalidate the mask');
 const transect=Array.from({length:600},(_,i)=>({coord:[10+i*.0017,59+Math.cos(i/145)*.2]}));
 const routeTiles=along(transect);
 assert(routeTiles.length<=20);

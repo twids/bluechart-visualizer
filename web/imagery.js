@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 'use strict';
-// Composite only the current geographic window. A bounded bitmap cache and
-// ordered batches keep detailed image insets above their surrounding mosaic.
+// Composite only the current geographic window. Paint independent images
+// as they arrive, preserving the chart's order wherever footprints overlap.
 const ChartImagery={create({redraw,project,view,state}) {
   const $=id=>document.getElementById(id);
   const {set}=ChartI18n;
   const toggle=$('imagery-on'),alpha=$('imagery-alpha'),status=$('imagery-status');
   const cache=new Map();
   let bytes=0,controller=null,sequence=0,chart=null,mosaic=null,coverage='',reason='',pending=null;
-  const MAX_BYTES=48*1024*1024;
+  let focus=null,refreshTimer=null;
+  const MAX_BYTES=48*1024*1024,MAX_IMAGES=96,REFRESH_MS=150;
   function report(message,loading=false){
-    coverage=message;
+    if(!loading)coverage=message;
     status.setAttribute('aria-busy',String(loading));
     set(status,reason||message);
   }
@@ -20,8 +21,10 @@ const ChartImagery={create({redraw,project,view,state}) {
   }
   function cancel(keepView=false){
     sequence++;controller?.abort();controller=null;
+    clearTimeout(refreshTimer);refreshTimer=null;
     if(!keepView)pending=null;
-    trim();status.setAttribute('aria-busy','false');
+    trim();
+    if(status.getAttribute('aria-busy')==='true')report(coverage);
   }
   function clear(){
     cancel();chart=null;mosaic=null;reason='';
@@ -36,14 +39,14 @@ const ChartImagery={create({redraw,project,view,state}) {
     const result=await fetch('/api/raster?'+key,{signal});
     if(!result.ok)throw Error();
     const image=await createImageBitmap(await result.blob());
-    if(signal.aborted){image.close();throw Error()}
+    if(signal.aborted||image.width>1024||image.height>1024){image.close();throw Error()}
     if(cache.has(key)){image.close();return cache.get(key)}
     const item={image,cost:image.width*image.height*4};
     cache.set(key,item);bytes+=item.cost;
     return item;
   }
   function trim(){
-    while(bytes>MAX_BYTES&&cache.size){
+    while(bytes>MAX_BYTES||cache.size>2*MAX_IMAGES){
       const key=cache.keys().next().value,item=cache.get(key);
       cache.delete(key);bytes-=item.cost;item.image.close();
     }
@@ -60,20 +63,36 @@ const ChartImagery={create({redraw,project,view,state}) {
       const [x,y]=project(p);
       return [(x-a[0])*sx,(b[1]-y)*sy];
     };
-    function paint(entry,bitmap){
-      const [west,south,east,north]=entry.bbox;
-      const [x,y]=projectPixel([west,north]),[right,bottom]=projectPixel([east,south]);
-      ctx.save();
-      if(entry.clip?.length>=3){
-        ctx.beginPath();
-        for(const p of entry.clip)ctx.lineTo(...projectPixel(p));
-        ctx.closePath();ctx.clip();
+    function plan(entries){
+      // In perspective the point under the centre of the screen is much
+      // nearer than the centre of the full geographic bounding rectangle.
+      const cx=focus?(focus[0]-a[0])*sx:canvas.width/2;
+      const cy=focus?(b[1]-focus[1])*sy:canvas.height/2;
+      const jobs=[];
+      // The order of ties is significant for overlapping tiles in one level.
+      for(const entry of [...entries].sort((a,b)=>a.bits-b.bits)){
+        const [west,south,east,north]=entry.bbox;
+        // Shared edges snap to the same pixel, leaving no hairline gaps.
+        const [x,y]=projectPixel([west,north]).map(Math.round);
+        const [right,bottom]=projectPixel([east,south]).map(Math.round);
+        const distance=Math.hypot(Math.max(0,x-cx,cx-right),Math.max(0,y-cy,cy-bottom));
+        const before=jobs.filter(j=>j.x<right&&x<j.right&&j.y<bottom&&y<j.bottom);
+        jobs.push({entry,x,y,right,bottom,distance,before,done:false});
       }
-      // Shared edges snap to the same pixel, leaving no hairline gaps.
-      ctx.drawImage(bitmap,Math.round(x),Math.round(y),Math.round(right)-Math.round(x),Math.round(bottom)-Math.round(y));
-      ctx.restore();
+      return jobs.sort((a,b)=>a.distance-b.distance);
     }
-    return {image:{canvas,west:a[0],north:b[1],width:w,height:h},paint};
+    function paint({entry,x,y,right,bottom},bitmap){
+      ctx.save();
+      try{
+        if(entry.clip?.length>=3){
+          ctx.beginPath();
+          for(const p of entry.clip)ctx.lineTo(...projectPixel(p));
+          ctx.closePath();ctx.clip();
+        }
+        ctx.drawImage(bitmap,x,y,right-x,bottom-y);
+      }finally{ctx.restore()}
+    }
+    return {image:{canvas,west:a[0],north:b[1],width:w,height:h,revision:0},plan,paint};
   }
   async function load(id,bounds,bits,scale){
     cancel();
@@ -92,33 +111,65 @@ const ChartImagery={create({redraw,project,view,state}) {
       if(!response.ok)throw Error();
       const list=await response.json();
       if(request!==sequence)return;
-      if(list.chart_id!==id||!Array.isArray(list.rasters)||list.rasters.length>96)throw Error();
+      if(list.chart_id!==id||!Array.isArray(list.rasters)||list.rasters.length>MAX_IMAGES)throw Error();
       if(!list.rasters.length){
         mosaic=null;report(list.total?'No aerial images in this area.':'This chart has no supported aerial images.');
         redraw();return;
       }
       const result=compose(bounds,scale);
-      let count=0;
-      for(let i=0;i<list.rasters.length;i+=3){
-        const items=list.rasters.slice(i,i+3);
-        const batch=await Promise.allSettled(items.map(v=>bitmap(id,v,signal)));
-        if(request!==sequence)return;
-        batch.forEach((v,j)=>{if(v.status==='fulfilled'){result.paint(items[j],v.value.image);count++}});
-        trim();
+      const queue=result.plan(list.rasters),active=new Set();
+      const current=()=>request===sequence&&!signal.aborted&&toggle.checked;
+      let count=0,lastPaint=-Infinity;
+      function publish(){
+        if(!current())return;
+        clearTimeout(refreshTimer);refreshTimer=null;
+        if(result.image.revision===count)return;
+        result.image.revision=count;
+        mosaic=result.image;
+        lastPaint=performance.now();
+        redraw();
       }
-      mosaic=count?result.image:null;
+      async function fill(job){
+        try{
+          const item=await bitmap(id,job.entry,signal);
+          if(!current())return;
+          result.paint(job,item.image);count++;
+          // A cache hit burst needs one repaint. A slow connection gets
+          // the first available pixels immediately and bounded GPU uploads.
+          if(refreshTimer===null)refreshTimer=setTimeout(publish,Math.max(0,lastPaint+REFRESH_MS-performance.now()));
+        }catch{/* Leave the vector chart visible when this image failed. */}
+        finally{
+          // A failed base image must not block a valid overlapping inset.
+          job.done=true;
+          if(current())trim();
+        }
+      }
+      while(queue.length||active.size){
+        while(active.size<3){
+          const next=queue.findIndex(job=>job.before.every(earlier=>earlier.done));
+          if(next<0)break;
+          const [job]=queue.splice(next,1);
+          const work=fill(job).finally(()=>active.delete(work));
+          active.add(work);
+        }
+        await Promise.race(active);
+        if(!current())return;
+      }
       report(count===0?'Could not load the aerial images.':
         count<list.rasters.length||list.truncated||list.partial?'Partial aerial coverage. Gaps show the vector chart.':
         'Chart imagery. Coverage and capture dates vary.');
-      redraw();
+      if(count)publish();
+      else{mosaic=null;redraw()}
     }catch(error){
       if(request!==sequence)return;
+      controller?.abort();clearTimeout(refreshTimer);refreshTimer=null;
       mosaic=null;report('Could not load the aerial images.');redraw();
     }finally{
       if(request===sequence){pending=null;controller=null;trim()}
     }
   }
   function draw(ctx,camera){
+    focus=camera.center;
     if(!toggle.checked)return null;
     const current=state(),next=blocked(current);
     if(next!==reason){

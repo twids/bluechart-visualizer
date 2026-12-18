@@ -2,6 +2,7 @@
 use crate::{
     format::*,
     img::{Img, Part, ReadCache},
+    overview,
 };
 use anyhow::{ensure, Context, Result};
 use lru::LruCache;
@@ -38,6 +39,7 @@ pub struct Decoded {
 }
 pub struct GeometryCache {
     items: LruCache<(String, String, usize), Arc<Decoded>>,
+    pub(crate) overviews: overview::Memory,
     pub bytes: usize,
     pub hits: u64,
     pub misses: u64,
@@ -46,6 +48,7 @@ impl GeometryCache {
     pub fn new() -> Self {
         Self {
             items: LruCache::unbounded(),
+            overviews: overview::Memory::new(),
             bytes: 0,
             hits: 0,
             misses: 0,
@@ -85,6 +88,31 @@ impl GeometryCache {
     }
 }
 pub type SharedCache = Arc<Mutex<GeometryCache>>;
+
+// Keep the cached and ordinary compact API representations identical.
+pub fn compact_feature(feature: &mut Value) {
+    let f = feature.as_object_mut().unwrap();
+    f.retain(|k, _| {
+        [
+            "kind",
+            "type",
+            "label",
+            "tile",
+            "depth_m",
+            "symbol_detail",
+            "coords",
+        ]
+        .contains(&k.as_str())
+    });
+    if let Some(points) = f.get_mut("coords").and_then(Value::as_array_mut) {
+        for p in points {
+            for v in p.as_array_mut().unwrap() {
+                *v = json!((v.as_f64().unwrap() * 1e6).round() / 1e6);
+            }
+        }
+    }
+}
+
 pub struct Chart {
     pub img: Img,
     pub tiles: Vec<Tile>,
@@ -94,7 +122,7 @@ pub struct Chart {
     pub coverage: Bounds,
     pub cache: SharedCache,
     index: Mutex<LruCache<String, Arc<Vec<Sub>>>>,
-    overview: Mutex<Option<std::path::PathBuf>>,
+    overview: Mutex<Option<(std::path::PathBuf, u64)>>,
     pub overview_destination: Option<std::path::PathBuf>,
     pub media: Mutex<Option<Arc<crate::media::Media>>>,
     pub terrain: Mutex<Option<Arc<crate::terrain::Terrain>>>,
@@ -173,7 +201,7 @@ impl Chart {
             coverage,
             cache,
             index: Mutex::new(LruCache::new(NonZeroUsize::new(4).unwrap())),
-            overview: Mutex::new(valid_overview),
+            overview: Mutex::new(valid_overview.map(|path| (path, 0))),
             overview_destination: overview.map(Path::to_path_buf),
             media: Mutex::new(None),
             terrain: Mutex::new(None),
@@ -181,7 +209,22 @@ impl Chart {
         })
     }
     pub fn publish_overview(&self, path: &Path) {
-        *self.overview.lock().unwrap() = Some(path.to_path_buf());
+        let mut current = self.overview.lock().unwrap();
+        let next = current
+            .as_ref()
+            .map_or(1, |(_, publication)| publication + 1);
+        *current = Some((path.to_path_buf(), next));
+    }
+    pub fn warm_overview(&self, cancel: &dyn Fn() -> bool) {
+        let source = self.overview.lock().unwrap().clone();
+        if let Some((path, publication)) = source {
+            for level in [13, 15] {
+                if cancel() {
+                    break;
+                }
+                let _ = overview::prepare(self, &path, publication, level, cancel);
+            }
+        }
     }
     fn tile(img: &Img, tre: &Part) -> Result<Tile> {
         let h = img.header(tre, 0x121)?;
@@ -644,6 +687,52 @@ impl Chart {
         }
         Ok((selected, errors))
     }
+    // Warm at most one narrow band. Only a flat preview needs geometry,
+    // and it paints polygons without labels, points, or hit testing.
+    pub fn prefetch(
+        &self,
+        bbox: Bounds,
+        bits: u8,
+        fishing: bool,
+        preview: bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Value>> {
+        const LIMIT: usize = 48;
+        if bits < 18 || (bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) > 2.0 {
+            return Ok(None);
+        }
+        let (subs, warnings) = self.selection(bbox, bits, fishing, cancel, LIMIT)?;
+        if subs.is_empty() || subs.len() > LIMIT || !warnings.is_empty() {
+            return Ok(None);
+        }
+        let mut labels = ReadCache::default();
+        let mut polygons = Vec::new();
+        for (i, sub) in &subs {
+            ensure!(!cancel(), "Superseded map request");
+            let decoded = self.decode_sub(&self.tiles[*i], sub, &mut labels, cancel)?;
+            if !decoded.warnings.is_empty() {
+                return Ok(None);
+            }
+            if preview {
+                for f in &decoded.features {
+                    if f.kind == "polygon" && intersects(f.bbox, bbox) {
+                        if polygons.len() >= 4000 {
+                            return Ok(None);
+                        }
+                        let mut shape = json!({"kind":"polygon","type":f.typ,"coords":f.coords});
+                        compact_feature(&mut shape);
+                        polygons.push(shape);
+                    }
+                }
+            }
+        }
+        ensure!(!cancel(), "Superseded map request");
+        Ok(Some(if preview {
+            json!({"chart_id":self.id, "features":polygons, "stats":{"effective_bits":bits}})
+        } else {
+            json!({"warmed":true})
+        }))
+    }
     pub fn features_limited(
         &self,
         bbox: Bounds,
@@ -652,6 +741,19 @@ impl Chart {
         cancel: &dyn Fn() -> bool,
         limit: usize,
     ) -> Result<Value> {
+        Ok(self
+            .map_features(bbox, bits, fishing, cancel, limit, false)?
+            .0)
+    }
+    pub fn map_features(
+        &self,
+        bbox: Bounds,
+        bits: u8,
+        fishing: bool,
+        cancel: &dyn Fn() -> bool,
+        limit: usize,
+        compact: bool,
+    ) -> Result<(Value, Option<overview::Compact>)> {
         let start = Instant::now();
         let before = self.img.bytes.load(Ordering::Relaxed);
         let (hits, misses) = {
@@ -677,25 +779,34 @@ impl Chart {
         };
         let mut result = Vec::new();
         let mut used_overview = false;
+        let mut prepared = None;
         if effective <= 17 {
-            if let Some(path) = self.overview.lock().unwrap().clone() {
-                let db = rusqlite::Connection::open_with_flags(
-                    path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )?;
-                db.execute_batch("PRAGMA cache_size=-8192; PRAGMA query_only=ON;")?;
+            let source = self.overview.lock().unwrap().clone();
+            if let Some((path, publication)) = source {
                 let level = [13u8, 15, 17]
                     .into_iter()
                     .min_by_key(|v| v.abs_diff(effective))
                     .unwrap();
-                let mut query=db.prepare("SELECT payload FROM overview WHERE level=? AND id IN (SELECT id FROM bounds WHERE west<=? AND east>=? AND south<=? AND north>=?)")?;
-                let rows = query.query_map(
-                    rusqlite::params![level, bbox[2], bbox[0], bbox[3], bbox[1]],
-                    |r| r.get::<_, String>(0),
-                )?;
-                for row in rows {
-                    ensure!(!cancel(), "Superseded map request");
-                    result.push(serde_json::from_str::<Feature>(&row?)?);
+                if compact {
+                    if let Some(rows) = overview::lookup(self, publication, level) {
+                        prepared = Some(rows.select(bbox, cancel)?);
+                    }
+                }
+                if prepared.is_none() {
+                    let db = rusqlite::Connection::open_with_flags(
+                        path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    db.execute_batch("PRAGMA cache_size=-8192; PRAGMA query_only=ON;")?;
+                    let mut query=db.prepare("SELECT payload FROM overview WHERE level=? AND id IN (SELECT id FROM bounds WHERE west<=? AND east>=? AND south<=? AND north>=?)")?;
+                    let rows = query.query_map(
+                        rusqlite::params![level, bbox[2], bbox[0], bbox[3], bbox[1]],
+                        |r| r.get::<_, String>(0),
+                    )?;
+                    for row in rows {
+                        ensure!(!cancel(), "Superseded map request");
+                        result.push(serde_json::from_str::<Feature>(&row?)?);
+                    }
                 }
                 selected.clear();
                 used_overview = true;
@@ -729,10 +840,26 @@ impl Chart {
                 }
             }
         }
-        let cache = self.cache.lock().unwrap();
-        Ok(
-            json!({"features":result,"warnings":errors,"chart_id":self.id,"chart_title":self.img.title,"stats":{"features":result.len(),"subdivisions":selected.len(),"effective_bits":effective,"overview_cache":used_overview,"bytes_read":self.img.bytes.load(Ordering::Relaxed)-before,"total_bytes_read":self.img.bytes.load(Ordering::Relaxed),"max_read_bytes":self.img.max_read.load(Ordering::Relaxed),"cache_estimate_bytes":cache.bytes,"cache_hits":cache.hits-hits,"cache_misses":cache.misses-misses,"seconds":start.elapsed().as_secs_f64()}}),
-        )
+        let count = prepared.as_ref().map_or(result.len(), |rows| rows.count);
+        let (bytes, cache_hits, cache_misses) = {
+            let cache = self.cache.lock().unwrap();
+            (cache.bytes, cache.hits - hits, cache.misses - misses)
+        };
+        let mut payload = json!({
+            "features":result,"warnings":errors,"chart_id":self.id,"chart_title":self.img.title,
+            "stats":{
+                "features":count, "subdivisions":selected.len(), "effective_bits":effective,
+                "overview_cache":used_overview, "bytes_read":self.img.bytes.load(Ordering::Relaxed)-before,
+                "total_bytes_read":self.img.bytes.load(Ordering::Relaxed),
+                "max_read_bytes":self.img.max_read.load(Ordering::Relaxed),
+                "cache_estimate_bytes":bytes, "cache_hits":cache_hits,"cache_misses":cache_misses,
+                "seconds":start.elapsed().as_secs_f64()
+            }
+        });
+        if prepared.is_some() {
+            payload["stats"]["overview_memory"] = json!(true);
+        }
+        Ok((payload, prepared))
     }
     pub fn metadata(&self) -> Value {
         json!({"chart_id":self.id,"title":self.img.title,"file_size":self.img.size,"block_size":self.img.block_size,"parts":self.img.parts.len(),"tiles":self.tiles.iter().map(|t|json!({"id":t.id,"bbox":t.bbox,"levels":t.levels,"subdivisions":t.levels.iter().map(|l|l.count).sum::<usize>()})).collect::<Vec<_>>(),"warnings":self.warnings,"initial_bbox":self.tiles[0].bbox,"coverage_bbox":self.coverage,"coverage_bounds":self.coverage,"overview_available":self.overview.lock().unwrap().is_some(),"limitations":["Technical prototype; not for navigation.","3D terrain and seabed use embedded DEM heights where available; the height scale is adjustable.","Simplified symbols. Light sectors and NET labels are not displayed.","Embedded aerial imagery has limited coverage. Dates and positional accuracy are unknown.","Experimental routes do not verify depths, bridge clearance or all hazards."]})

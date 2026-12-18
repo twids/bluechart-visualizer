@@ -47,6 +47,9 @@ function resizeCanvas(){const d=canvasRatio(),w=Math.round(width*d),h=Math.round
 let selectedChart='',catalog=[],metadataSequence=0,selectedOverlays=new Set();
 let searchTimer,searchController,searchSequence=0,searchResults=[],searchActive=-1,searchPlace=null,searchMode="instant",searchMessage="";
 const searchInput=$('place-query'),searchList=$('search-results');
+// Only keep complete, successful responses in this tab, keyed by chart and
+// exact query. Results can change while a search index is being built.
+const recentSearches=new Map();
 const shell=ChartShell.create({redraw:()=>draw(),closeResults});
 const searchMarker=document.createElement('div');searchMarker.id='search-marker';searchMarker.hidden=true;$('map').append(searchMarker);
 const placePanel=PlacePanel.create({shell,screen,go:item=>chooseResult(-1,item),photos:photoLayer,
@@ -79,6 +82,11 @@ const imagery=ChartImagery.create({
  state:()=>({perspective,bottom:terrainLayer.state().view==='seabed',compare:compare.active,relief:terrainLayer.ready}),
  view:()=>[visibleChart,viewport(),detailBits(),scale]
 });
+const ahead=ChartAhead.create({
+ clientId,terrain:terrainLayer,paint:paintLeadingEdge,
+ busy:()=>flight.active||compare.active||$('terrain-status').getAttribute('aria-busy')==='true'||
+   $('imagery-status').getAttribute('aria-busy')==='true'||$('chart').getAttribute('aria-busy')==='true'
+});
 const flight=ChartFlight.create({
  camera,project,
  onEnter(){
@@ -89,6 +97,7 @@ const flight=ChartFlight.create({
   perspective=true;$('pitch').value='53';setPerspective();return initial;
  },
  apply(pose){center=pose.center;scale=pose.scale;yaw=pose.yaw;draw()},
+ onPause(){draw();schedule(0)},
  refresh(){clearTimeout(timer);writeUrlView();load()},
  ready(){return $('map-loading').hidden&&$('terrain-status').getAttribute('aria-busy')!=='true'},
  onExit(initial){
@@ -156,22 +165,44 @@ function chooseResult(index,place=searchResults[index]){
  uiText('search-status',place.photos?.length?'Selected {label} · {title} · {n} aerial photos available at camera markers':'Selected {label} · {title}',{label:place.label,title:place.chart_title||ChartI18n.t('Saved places'),n:place.photos?.length});
  shell.onMap();canvas.focus({preventScroll:true});
 }
-async function searchPlaces(request,text,chart){
+function showMatches(request,text,data){
+ searchResults=data.results;
+ searchMessage=[searchResults.length?`${searchResults.length} results${searchResults.length===20?' (first 20)':''}.`:'No matching places.',...(data.warnings||[])].join(' ');
+ renderSearchResults(request,text);
+}
+async function searchPlaces(request,text,chart,typing=false){
  if(request!==searchSequence)return;
  const coordinates=ChartPlaces.parse(text);
  if(coordinates){
    searchResults=[{coordinates,label:ChartPlaces.format(coordinates),chart_title:'WGS 84',chart_id:visibleChart||selectedChart}];
    searchMessage='Coordinates · WGS 84';renderSearchResults(request,text);return;
  }
- searchController=new AbortController();searchInput.setAttribute('aria-busy','true');uiText($('search-status'),'Searching chart names…');
+ const key=JSON.stringify([chart,text]),cached=recentSearches.get(key);
+ if(cached){
+  recentSearches.delete(key);
+  if(cached.until>performance.now()){
+   recentSearches.set(key,cached);
+   showMatches(request,text,cached.data);
+   return;
+  }
+ }
+ if(typing){
+  uiText('search-status','');
+  searchTimer=setTimeout(()=>searchPlaces(request,text,chart),120);
+  return;
+ }
+ searchController=new AbortController();searchInput.setAttribute('aria-busy','true');
+ const hint=setTimeout(()=>{if(request===searchSequence)uiText('search-status','Searching chart names…')},150);
  try{
   const response=await fetch(`/api/search?chart=${encodeURIComponent(chart)}&q=${encodeURIComponent(text)}`,{signal:searchController.signal});
   const data=await response.json();if(request!==searchSequence)return;if(!response.ok)throw Error(data.error||'Search failed');
-  searchResults=data.results;searchMessage=[searchResults.length?`${searchResults.length} results${searchResults.length===20?' (first 20)':''}.`:'No matching places.',...(data.warnings||[])].join(' ');
-  renderSearchResults(request,text);
-
+  if(!data.warnings?.length&&Array.isArray(data.results)){
+   recentSearches.set(key,{data,until:performance.now()+120000});
+   if(recentSearches.size>32)recentSearches.delete(recentSearches.keys().next().value);
+  }
+  showMatches(request,text,data);
  }catch(e){if(request!==searchSequence||e.name==='AbortError')return;dismissResults();searchMessage=`Could not search: ${e.message}`;uiText($('search-status'),searchMessage);if(searchMode==='full'){uiText($('results-summary'),searchMessage);$('full-search-results').replaceChildren()}}
- finally{if(request===searchSequence)searchInput.setAttribute('aria-busy','false')}
+ finally{clearTimeout(hint);if(request===searchSequence)searchInput.setAttribute('aria-busy','false')}
 }
 function renderSearchResults(request,text){
  searchActive=-1;searchInput.removeAttribute('aria-activedescendant');searchList.replaceChildren();$('full-search-results').replaceChildren();
@@ -232,8 +263,7 @@ searchInput.oninput=()=>{
  closeResults();const text=searchInput.value.trim();
  if(!text)placePanel.close()
  if(!text){uiText($('search-status'),'Enter a place name. One or two characters match exact names.');return}
- uiText($('search-status'),'Waiting to search…');const request=searchSequence,chart=selectedChart;
- searchTimer=setTimeout(()=>searchPlaces(request,text,chart),250);
+ searchPlaces(searchSequence,text,selectedChart,true);
 };
 searchInput.onkeydown=e=>{
  if(e.key==='Escape'){e.preventDefault();if(!$('search-suggestions').hidden)hideSuggestions();else clearSearch();return}
@@ -268,7 +298,7 @@ function viewport(){
 }
 function detailBits(){return Math.max(11,Math.min(24,Math.round(Math.log2(scale)+10)))}
 function fitBounds(b){
- if(!meta)return;const rect=canvas.getBoundingClientRect();width=rect.width;height=rect.height;
+ if(!meta)return;const rect=canvas.getBoundingClientRect();width=rect.width;height=rect.height;resizeCanvas();
  const a=project(b.slice(0,2)),z=project(b.slice(2));center=[(a[0]+z[0])/2,(a[1]+z[1])/2];
  const flatScale=Math.min(width/(z[0]-a[0]),height/(z[1]-a[1]))*.90;
  scale=flatScale;
@@ -317,7 +347,9 @@ function areas(){
  if(areaSource!==features){areaSource=features;sortedAreas=sortAreas(features)}
  return sortedAreas;
 }
-function drawVectors(features,polygons,speedAreas,experimentalSpeedAreas,hits,primary,atCentre){
+const noPicking={add(){}};
+function drawVectors(features,polygons,speedAreas,experimentalSpeedAreas,hits,primary,atCentre,moving){
+ if(moving)hits=noPicking;
  function drawAreas(overlays){
  for(const f of polygons){
   if(!!polygonColors[f.type]===overlays)continue;
@@ -332,7 +364,7 @@ function drawVectors(features,polygons,speedAreas,experimentalSpeedAreas,hits,pr
  drawAreas(false);
  if(primary){
   const aerial=imagery.draw(ctx,camera());
-  terrainLayer.draw(ctx,camera(),layers,aerial);
+  terrainLayer.draw(ctx,camera(),layers,aerial,moving);
  }
  drawAreas(true);
  // Show the chart label when the view centre lies inside a displayed area,
@@ -349,11 +381,15 @@ function drawVectors(features,polygons,speedAreas,experimentalSpeedAreas,hits,pr
  for(const f of features){if(f.kind!=='line')continue;
   if(hiddenFeatureTypes.has(f.type)||f.tile?.startsWith('F')&&!layers.fishing||!layers[ChartFeatures.layer(f)])continue;
   // Avoid drawing flat chart contours over the displaced model isolines.
-  if(terrainLayer.seabed && ChartFeatures.layer(f)==='water' && f.type!==0x10307)continue;
+  if((terrainLayer.seabed||moving)&&ChartFeatures.layer(f)==='water'&&f.type!==0x10307)continue;
   const paths=path(f),style=ChartFeatures.lineStyle(f);ctx.lineWidth=style.width;ctx.strokeStyle=darkMap()?(ChartFeatures.layer(f)==='water'?'#437487':f.type===0x10101?'#aab18b':'#a7889c'):style.color;ctx.setLineDash(style.dash);ctx.stroke();ctx.setLineDash([]);for(const points of paths)hits.add(f,points);
  }
  const occupied=new Set();
- function textFree(text,x,y,color,size,cell=60){const key=`${Math.floor(x/cell)},${Math.floor(y/18)}`;if(occupied.has(key))return false;occupied.add(key);label(text,x,y,color,size);return true}
+ function textFree(text,x,y,color,size,cell=60){
+  const key=`${Math.floor(x/(moving?cell*1.6:cell))},${Math.floor(y/(moving?30:18))}`;
+  if(occupied.has(key))return false;
+  occupied.add(key);label(text,x,y,color,size);return true;
+ }
  for(const f of features){if(f.kind!=='point'||hiddenFeatureTypes.has(f.type))continue;const raised=terrainLayer.symbol(f);
    const p=f.projected[0], z=terrainLayer.offset(p,f.type>=0x10300&&f.type<=0x10302?'terrain':'surface');
    const [x,y]=camera().screen([p[0],p[1],z]);if(!Number.isFinite(x)||x<0||x>width||y<0||y>height)continue;
@@ -371,18 +407,53 @@ function drawVectors(features,polygons,speedAreas,experimentalSpeedAreas,hits,pr
   hits.add(f,[[x,y]]);
  }
 }
+// A single low-cost strip fills the otherwise blank edge of a moving 2D
+// preview. It owns no hit targets and dies with this particular bitmap.
+function paintLeadingEdge(frame,camera,box,items){
+ if(frame!==rendered||items.length>4000)return;
+ const [x,y]=camera.screen(project([box[0],box[3]]));
+ const [right,bottom]=camera.screen(project([box[2],box[1]]));
+ const w=right-x,h=bottom-y;
+ if(w<=0||h<=0||w*h>1600000)return;
+ const strip=document.createElement('canvas');
+ strip.width=Math.ceil(w);strip.height=Math.ceil(h);
+ const c=strip.getContext('2d'),colors=darkMap()?nightColors:polygonColors;
+ c.translate(-x,-y);
+ for(const f of sortAreas(items)){
+  if(!colors[f.type]||!layers[ChartFeatures.layer(f)])continue;
+  c.beginPath();
+  for(const coord of f.coords)c.lineTo(...camera.screen(project(coord)));
+  c.fillStyle=colors[f.type];c.fill();
+ }
+ frame.edge={strip,x,y,w,h};
+}
+function drawPreview(){
+ const ratio=canvasRatio(),k=scale/rendered.scale;
+ ctx.setTransform(ratio,0,0,ratio,0,0);
+ ctx.fillStyle=darkMap()?'#142d3c':'#e5eff0';ctx.fillRect(0,0,width,height);
+ const x=width/2-k*rendered.width/2+(rendered.center[0]-center[0])*scale;
+ const y=height/2-k*rendered.height/2+(center[1]-rendered.center[1])*scale;
+ const edge=rendered.edge;
+ if(edge)ctx.drawImage(edge.strip,x+k*edge.x,y+k*edge.y,k*edge.w,k*edge.h);
+ ctx.drawImage(rendered.canvas,x,y,rendered.width*k,rendered.height*k);
+ uiText($('detail'),`Detail level ${detailBits()} / 24`);
+}
 function draw(full=true){
+ if(full&&frame!==null){cancelAnimationFrame(frame);frame=null}
+ const moving=!full||flight.playing;
+ const quality=moving?'moving':'full';
+ if(canvas.dataset.quality!==quality)canvas.dataset.quality=quality;
  const heading=((yaw*180/Math.PI)%360+360)%360;
  $('north').querySelector('svg').style.transform='rotate('+(-heading)+'deg)';
  $('bearing').textContent=Math.round(heading)%360?(Math.round(heading)%360)+'°':'N';
  photoLayer.draw();placePanel.draw();profile.position();flight.place();
  positionSearchMarker();
  positionLocationMarker();
- if(!full&&!compare.active&&rendered&&pitch===0&&yaw===0){const ratio=canvasRatio(),k=scale/rendered.scale;ctx.setTransform(ratio,0,0,ratio,0,0);ctx.fillStyle=darkMap()?'#142d3c':'#e5eff0';ctx.fillRect(0,0,width,height);const x=width/2-k*rendered.width/2+(rendered.center[0]-center[0])*scale,y=height/2-k*rendered.height/2+(center[1]-rendered.center[1])*scale;ctx.drawImage(rendered.canvas,x,y,rendered.width*k,rendered.height*k);uiText($('detail'),`Detail level ${detailBits()} / 24`);return}
+ if(!full&&!compare.active&&rendered&&pitch===0&&yaw===0)return drawPreview();
  const ratio=canvasRatio();ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,width,height);ctx.fillStyle=darkMap()?'#142d3c':'#e5eff0';ctx.fillRect(0,0,width,height);hits.clear();$('tooltip').hidden=true;
  compare.draw(ctx,width,height,
-  atCentre=>drawVectors(features,areas(),speedAreas,experimentalSpeedAreas,hits,true,atCentre),
-  (second,index,atCentre)=>drawVectors(second.features,second.polygons,second.speedAreas,second.experimentalSpeedAreas,index,false,atCentre));
+  atCentre=>drawVectors(features,areas(),speedAreas,experimentalSpeedAreas,hits,true,atCentre,moving),
+  (second,index,atCentre)=>drawVectors(second.features,second.polygons,second.speedAreas,second.experimentalSpeedAreas,index,false,atCentre,moving));
  if(routeResult){
   const paths=camera().paths(routeResult.coords.map(project));ctx.save();ctx.lineWidth=5;ctx.strokeStyle='#fff';ctx.setLineDash(routeResult.reference?[7,7]:[]);ctx.beginPath();for(const points of paths)points.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.stroke();ctx.lineWidth=2.5;ctx.strokeStyle='#dc6731';ctx.stroke();ctx.restore();
  }
@@ -396,8 +467,22 @@ function draw(full=true){
  if(!perspective&&!compare.active&&pitch===0&&yaw===0){const bitmap=document.createElement('canvas');bitmap.width=canvas.width;bitmap.height=canvas.height;bitmap.getContext('2d').drawImage(canvas,0,0);rendered={canvas:bitmap,center:[...center],scale,width,height}}else rendered=null;
 }
 function preview(){if(frame===null)frame=requestAnimationFrame(()=>{frame=null;draw(false)})}
-function setLoading(active){$('map-loading').hidden=!active;canvas.setAttribute('aria-busy',String(active))}
-function pending(){imagery.cancel();compare.cancel();terrainLayer.cancel();++sequence;if(controller)controller.abort();hits.clear();$('tooltip').hidden=true;$('speed-here').hidden=true;setLoading(true)}
+let loadingTimer=null;
+function setLoading(active,reading=active){
+ const loading=$('map-loading');
+ // Keep the busy signal through a drag, but only time actual requests.
+ if(reading&&loadingTimer===null){
+  loadingTimer=setTimeout(()=>{
+   loading.dataset.visible='true';
+   uiText('status','Reading chart tiles…');
+  },160);
+ }else if(!reading&&loadingTimer!==null){
+  clearTimeout(loadingTimer);loadingTimer=null;delete loading.dataset.visible;
+ }
+ if(loading.hidden===active)loading.hidden=!active;
+ if(canvas.getAttribute('aria-busy')!==String(active))canvas.setAttribute('aria-busy',String(active));
+}
+function pending(reading=false){ahead.cancel();imagery.cancel();compare.cancel();terrainLayer.cancel();++sequence;if(controller)controller.abort();hits.clear();$('tooltip').hidden=true;$('speed-here').hidden=true;setLoading(true,reading)}
 let overviewPoll=null;
 function waitForOverview(chartId){
  if(overviewPoll)return;
@@ -425,31 +510,63 @@ async function speedDetail(chart,bounds,bits,request,signal){
  return found;
 }
 async function load(){
- if(!meta)return;const request=++sequence;if(controller)controller.abort();controller=new AbortController();const bounds=viewport(),bits=detailBits();setLoading(true);uiText($('status'),'Reading chart tiles…');
+ if(!meta)return;const request=++sequence;if(controller)controller.abort();controller=new AbortController();const bounds=viewport(),bits=detailBits();setLoading(true);
  try{const response=await fetch(`/api/features?chart=${encodeURIComponent(selectedChart)}&overlays=${encodeURIComponent([...selectedOverlays].join(','))}&bbox=${bounds.join(',')}&bits=${bits}&fishing=${layers.fishing?1:0}&compact=1&client=${clientId}&generation=${request}`,{signal:controller.signal});const data=await response.json();if(request!==sequence)return;if(!response.ok)throw Error(data.error);
   visibleChart=data.chart_id||'';routeWarning();
   if(routeMode==='manual'&&selectedChart==='auto'&&visibleChart)profile.resolve(visibleChart);
   uiText('active-chart',data.chart_title?'Active: {title}':'',{title:data.chart_title});
   features=data.features;for(const f of features)f.projected=f.coords.map(project);
-  let speedFeatures=features;
-  if((layers.speedAreas||layers.experimentalSpeedAreas)&&data.stats.effective_bits>=19&&data.stats.effective_bits<Math.min(bits,23)&&Math.max(bounds[2]-bounds[0],bounds[3]-bounds[1])<=.25){
-   try{const extra=await speedDetail(data.chart_id,bounds,data.stats.effective_bits+1,request,controller.signal);if(request!==sequence)return;speedFeatures=features.concat(extra)}
-   catch(e){if(e.name==='AbortError'||request!==sequence)return;data.warnings.push(e.message)}
-  }
-  speedAreas=ChartFeatures.speedAreas(speedFeatures);experimentalSpeedAreas=ChartFeatures.experimentalSpeedAreas(speedFeatures);
+  speedAreas=ChartFeatures.speedAreas(features);experimentalSpeedAreas=ChartFeatures.experimentalSpeedAreas(features);
   compare.options(catalog,data.chart_id,data.chart_title);compare.load(bounds,bits,layers.fishing);
+  terrainLayer.load(data.chart_id,areas(),features);
   if(imagery.enabled)imagery.load(data.chart_id,bounds,bits,scale);
-  terrainLayer.load(data.chart_id,areas(),features);draw();photoLayer.load(data.chart_id,viewport());$('empty').hidden=features.length>0||compare.active;
+  draw();photoLayer.load(data.chart_id,viewport());$('empty').hidden=features.length>0||compare.active;
+  // The optional four speed-detail reads must never hold up the base chart.
+  if((layers.speedAreas||layers.experimentalSpeedAreas)&&data.stats.effective_bits>=19&&data.stats.effective_bits<Math.min(bits,23)&&Math.max(bounds[2]-bounds[0],bounds[3]-bounds[1])<=.25){
+   setLoading(false);uiText('status','Reading speed details…');
+   try{
+    const extra=await speedDetail(data.chart_id,bounds,data.stats.effective_bits+1,request,controller.signal);
+    if(request!==sequence)return;
+    if(extra.length){
+     const combined=features.concat(extra);
+     speedAreas=ChartFeatures.speedAreas(combined);experimentalSpeedAreas=ChartFeatures.experimentalSpeedAreas(combined);
+     draw();
+    }
+   }catch(e){if(e.name==='AbortError'||request!==sequence)return;data.warnings.push(e.message)}
+  }
+  if(!compare.active&&!flight.active&&!selectedOverlays.size&&!imagery.enabled){
+   ahead.queue(camera(),data,request,layers.fishing,rendered,catalog.find(c=>c.id===visibleChart)?.coverage_bbox);
+  }else ahead.clear();
   if(data.warnings.some(w=>w.includes('Overview cache missing')))waitForOverview(data.chart_id);
   const s=data.stats;if(s.effective_bits!==undefined)uiText($('detail'),`Detail level ${s.effective_bits} / 24`);uiText($('status'),data.warnings.length?'Showing with limitations':'Chart loaded');
   uiText($('stats'),s.features===undefined?'Outside chart coverage.':`${number(s.features)} features · ${s.overview_cache?'local overview cache':`${number(s.subdivisions)} tiles`}\n${number(Math.round(s.bytes_read/1024))} kB read · ${s.seconds.toFixed(2)} s`);
   $('stats').style.whiteSpace='pre-line';uiText($('error-count'),data.warnings.length?`${data.warnings.length} decoding warnings`:'No decoding errors in this view');uiText('error-list',data.warnings.join('\n'));
  }catch(e){if(e.name==='AbortError'||request!==sequence)return;uiText($('status'),'Could not load chart');uiText($('error-count'),'Error');uiText('error-list',e.message);compare.stop();imagery.clear();terrainLayer.clear();features=[];speedAreas=[];experimentalSpeedAreas=[];draw()}
- finally{if(request===sequence&&!(drag&&drag.moved))setLoading(false)}
+ finally{if(request===sequence)setLoading(false)}
 }
-function schedule(delay=180){writeUrlView();pending();clearTimeout(timer);timer=setTimeout(load,delay)}
-function zoom(factor,x=width/2,y=height/2){const before=coord(x,y);scale=Math.max(3,Math.min(1400000,scale*factor));const after=coord(x,y),a=project(before),b=project(after);center[0]+=a[0]-b[0];center[1]+=a[1]-b[1];preview();schedule()}
-canvas.addEventListener('wheel',e=>{e.preventDefault();const r=canvas.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top)},{passive:false});
+function schedule(delay=0){
+ pending();clearTimeout(timer);
+ // Avoid a history write and a network read for every wheel/slider event.
+ if(!delay)writeUrlView();
+ timer=setTimeout(()=>{if(delay)writeUrlView();load()},delay);
+}
+function zoom(factor,x=width/2,y=height/2,delay=0){
+ const before=coord(x,y);
+ scale=Math.max(3,Math.min(1400000,scale*factor));
+ const after=coord(x,y),a=project(before),b=project(after);
+ center[0]+=a[0]-b[0];center[1]+=a[1]-b[1];
+ preview();schedule(delay);
+}
+let lastWheel=-Infinity;
+canvas.addEventListener('wheel',e=>{
+ e.preventDefault();
+ const r=canvas.getBoundingClientRect(),now=performance.now(),gap=now-lastWheel;
+ lastWheel=now;
+ // Render the preview at frame rate. Give a trackpad burst enough time to
+ // coalesce, but never make a button click wait for another event.
+ const delay=gap>150?32:Math.max(45,Math.min(90,Math.round(gap*1.6+16)));
+ zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top,delay);
+},{passive:false});
 canvas.addEventListener('dblclick',e=>{const r=canvas.getBoundingClientRect();zoom(3,e.clientX-r.left,e.clientY-r.top)});
 canvas.addEventListener('pointerdown',e=>{if((e.button!==0&&e.button!==2)||e.isPrimary===false||drag)return;e.preventDefault();$('route-context').hidden=true;canvas.focus({preventScroll:true});const r=canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;let routeIndex=-1,offset=[0,0],best=13;
  const takeover=flight.active;
@@ -757,19 +874,21 @@ async function calculateRoute(changed=false){
   draw();
  }
 }
-function setPerspective(){
+function setPerspective(delay=0){
  if(perspective&&compare.active)compare.stop();
+ if(perspective)terrainLayer.prepare();
  shell.perspective(perspective);
  pitch=perspective?Number($('pitch').value):0;rendered=null;resizeCanvas();
  $('view-3d').setAttribute('aria-pressed',String(perspective));$('view-tilt').hidden=!perspective;$('view-note').hidden=!perspective;
  $('relief-controls').hidden=!perspective;
  $('pitch-value').textContent=`${$('pitch').value}°`;uiAttr('pitch','aria-valuetext',`${$('pitch').value} degrees`);
  uiAttr(canvas,'aria-label',perspective?'Chart in 3D perspective: drag to pan, right-drag to rotate and tilt, scroll to zoom':'Chart with pan and zoom');
- draw();schedule();
+ if(delay)preview();else draw();
+ schedule(delay);
 }
 $('view-3d').onclick=()=>{perspective=!perspective;if(!perspective)yaw=0;setPerspective()};
 $('view-2d').onclick=()=>{if(perspective){perspective=false;setPerspective()}};
-$('pitch').oninput=setPerspective;
+$('pitch').oninput=()=>setPerspective(60);
 $('north').onclick=()=>{yaw=0;draw();schedule(0)};
 const speedConfirm=$('speed-confirm');let pendingSpeedLayer=null;
 document.querySelectorAll('[data-layer]').forEach(e=>e.onchange=()=>{
@@ -785,14 +904,19 @@ document.querySelectorAll('[data-layer]').forEach(e=>e.onchange=()=>{
 $('speed-accept').onclick=()=>{if(pendingSpeedLayer){pendingSpeedLayer.checked=true;layers[pendingSpeedLayer.dataset.layer]=true;schedule(0)}speedConfirm.close()};
 $('speed-cancel').onclick=()=>speedConfirm.close();
 speedConfirm.addEventListener('close',()=>{if(pendingSpeedLayer)pendingSpeedLayer.focus();pendingSpeedLayer=null});
-new ResizeObserver(()=>{const r=canvas.getBoundingClientRect();width=r.width;height=r.height;resizeCanvas();draw();schedule()}).observe(canvas);
+new ResizeObserver(()=>{
+ const r=canvas.getBoundingClientRect(),changed=r.width!==width||r.height!==height;
+ if(!changed&&canvas.width===Math.round(width*canvasRatio())&&canvas.height===Math.round(height*canvasRatio()))return;
+ width=r.width;height=r.height;resizeCanvas();draw();
+ if(changed&&meta&&viewReady)schedule(65);
+}).observe(canvas);
 async function selectChart(id,initial=false){
- suspendRoute();compare.stop();imagery.clear();
+ suspendRoute();compare.stop();imagery.clear();ahead.clear();
  photoLayer.clear();
  terrainLayer.clear();
  clearTimeout(overviewPoll);overviewPoll=null;
  clearSearch();searchInput.disabled=true;
- const generation=++metadataSequence;pending();clearTimeout(timer);selectedChart=id;selectedOverlays.clear();features=[];speedAreas=[];experimentalSpeedAreas=[];hits.clear();rendered=null;$('tooltip').hidden=true;$('empty').hidden=true;$('active-chart').textContent='';
+ const generation=++metadataSequence;pending(true);clearTimeout(timer);selectedChart=id;selectedOverlays.clear();features=[];speedAreas=[];experimentalSpeedAreas=[];hits.clear();rendered=null;$('tooltip').hidden=true;$('empty').hidden=true;$('active-chart').textContent='';
  const previous=initial||!viewReady?null:viewport();meta=null;draw();uiText($('source'),'Loading selected chart…');$('chart-overlays').replaceChildren();
  try{const response=await fetch(`/api/metadata?chart=${encodeURIComponent(id)}`);const data=await response.json();if(generation!==metadataSequence)return;if(!response.ok)throw Error(data.error);meta=data;uiText($('source'),'User-supplied chart');
   $('limitations').replaceChildren();for(const text of [...meta.limitations,...meta.warnings]){const li=document.createElement('li');uiText(li,text);$('limitations').append(li)}

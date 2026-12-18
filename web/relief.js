@@ -19,7 +19,7 @@ const fragmentShader = `
   uniform sampler2D shore, aerial;
   uniform vec4 aerialFrame;
   uniform float aerialOpacity;
-  uniform bool showLand, showWater, night, bottom;
+  uniform bool showLand, showWater, night, bottom, moving;
   varying vec2 maskUV;
   varying vec3 slope;
   varying float metres;
@@ -49,15 +49,17 @@ const fragmentShader = `
       if (bottom) {
         float t = clamp(sqrt(depth/65.),0.,1.);
         rgb = mix(shallow,deep,t)*light;
-        // Interpolated relief is illustrative. Chart soundings stay separate.
-        float interval = depth < 30. ? 5. : 10.;
-        float contour = abs(fract(depth/interval+.5)-.5)*interval;
-        float rate = fwidth(depth);
-        float lw = min(interval*.19,max(rate*.8,.012));
-        float lines = (1.-smoothstep(lw*.16,lw,contour))*smoothstep(.2,1.,depth);
-        // A flat shelf at an exact multiple of 5 m isn't a filled contour.
-        lines *= smoothstep(.001,.036,rate);
-        rgb = mix(rgb,vec3(.86,.95,.98),.36*lines);
+        if (!moving) {
+          // Interpolated relief is illustrative. Chart soundings stay separate.
+          float interval = depth < 30. ? 5. : 10.;
+          float contour = abs(fract(depth/interval+.5)-.5)*interval;
+          float rate = fwidth(depth);
+          float lw = min(interval*.19,max(rate*.8,.012));
+          float lines = (1.-smoothstep(lw*.16,lw,contour))*smoothstep(.2,1.,depth);
+          // A flat shelf at an exact multiple of 5 m isn't a filled contour.
+          lines *= smoothstep(.001,.036,rate);
+          rgb = mix(rgb,vec3(.86,.95,.98),.36*lines);
+        }
       } else {
         vec3 mid = night ? vec3(.09,.24,.31) : vec3(.34,.69,.79);
         rgb = mix(shallow,mid,smoothstep(0.,16.,depth));
@@ -105,9 +107,10 @@ export function createRelief({onLoss, onRestore}) {
     imagery?.dispose();imagery=null;mosaic=null;
     lastFeatures=null; lastCamera=null;
   }
+  const maskSize=grid=>grid.width>=129?768:384;
   function build(entry,polygons){
     const {grid,key}=entry,{bounds:b,width:w,height:h,elevations_m:data}=grid;
-    const mask=TerrainGrid.mask(polygons,b,w>=129?768:384);
+    const mask=TerrainGrid.mask(polygons,b,maskSize(grid));
     const texture=new THREE.CanvasTexture(mask.canvas);
     texture.flipY=false;
     texture.generateMipmaps=false;texture.minFilter=THREE.LinearFilter;
@@ -139,7 +142,7 @@ export function createRelief({onLoss, onRestore}) {
     geo.setAttribute('position',new THREE.BufferAttribute(positions,3));
     geo.setAttribute('uv',new THREE.BufferAttribute(uv,2));
     geo.setAttribute('elevation',new THREE.BufferAttribute(elevation,1));
-    const uniforms={shore:{value:texture},bottom:{value:false},night:{value:false},showWater:{value:true},showLand:{value:true}};
+    const uniforms={shore:{value:texture},bottom:{value:false},moving:{value:false},night:{value:false},showWater:{value:true},showLand:{value:true}};
     uniforms.aerial={value:null};
     uniforms.aerialOpacity={value:0};
     uniforms.aerialFrame={value:new THREE.Vector4()};
@@ -153,6 +156,7 @@ export function createRelief({onLoss, onRestore}) {
     const {mesh,grid,rise,floor,uniforms}=tile;
     const {land,water,bottom,night,heightScale,depthScale}=options;
     uniforms.bottom.value=bottom;
+    uniforms.moving.value=options.moving;
     uniforms.night.value=night;
     uniforms.showLand.value=land;uniforms.showWater.value=water;
     uniforms.aerial.value=imagery;
@@ -163,7 +167,10 @@ export function createRelief({onLoss, onRestore}) {
       uniforms.aerialFrame.value.set((west-mosaic.west)/mosaic.width-mask.pad*sx,
         (mosaic.north-north)/mosaic.height-mask.pad*sy,sx,sy);
     }
-    const id=[land,water,bottom,heightScale,depthScale,...adjacent.map(x=>x?.key)].join(':');
+    // A replacement coarse mesh may have a different shoreline at the same
+    // address. Only its fine neighbours need their seam recomputed.
+    const edges=adjacent.map(t=>t&&t.grid.width*2-1===grid.width?t.mesh.id:0);
+    const id=[land,water,bottom,heightScale,depthScale,...edges].join(':');
     if(tile.shape===id)return;
     const geo=mesh.geometry, pos=geo.attributes.position, array=pos.array;
     const elevation=geo.attributes.elevation;
@@ -215,15 +222,25 @@ export function createRelief({onLoss, onRestore}) {
   }
   function render(ctx,camera,entries,polygons,points,options){
     const {scale,width,height,center,sin,cos,yawSin,yawCos}=camera;
-    if(lastFeatures!==polygons)clear();
-    lastFeatures=polygons;lastCamera=camera;settings=options;
+    lastCamera=camera;settings=options;
     const image=options.aerial?.image||null;
     if(mosaic!==image){
       imagery?.dispose();mosaic=image;
       imagery=image?new THREE.CanvasTexture(image.canvas):null;
-      if(imagery)imagery.flipY=false;
+      if(imagery){
+        imagery.flipY=false;
+        imagery.userData.revision=image.revision;
+      }
+    }else if(imagery&&imagery.userData.revision!==image.revision){
+      // New pixels in the same geographic frame. Keep the texture allocation
+      // and avoid uploading the canvas again on unrelated camera updates.
+      imagery.userData.revision=image.revision;
+      imagery.needsUpdate=true;
     }
-    const ratio=Math.min(2,Math.max(1,window.devicePixelRatio||1),Math.sqrt(6000000/(width*height)));
+    // Keep the exact shoreline and mesh. Reduce only the number of shaded
+    // pixels during a gesture, without reallocating terrain buffers.
+    const ratio=options.moving?Math.min(1,Math.sqrt(1000000/(width*height))):
+      Math.min(2,Math.max(1,window.devicePixelRatio||1),Math.sqrt(6000000/(width*height)));
     const sw=Math.max(1,Math.round(width*ratio)),sh=Math.max(1,Math.round(height*ratio));
     if(view.width!==sw||view.height!==sh)renderer.setSize(sw,sh,false);
     const range=camera.distance/scale*UNIT;
@@ -236,10 +253,15 @@ export function createRelief({onLoss, onRestore}) {
     for(const t of meshes.values())if(!keys.has(t.key))drop(t);
     const tiles=new Map();
     for(const entry of entries){
-      const t=meshes.get(entry.key)||build(entry,polygons);
+      let t=meshes.get(entry.key);
+      if(t&&(entry.grid!==t.grid||!TerrainGrid.sameMask(lastFeatures,polygons,t.grid.bounds,maskSize(t.grid)))){
+        drop(t);t=null;
+      }
+      if(!t)t=build(entry,polygons);
       t.mesh.position.set((t.west-center[0])*UNIT,(t.south-center[1])*UNIT,0);
       tiles.set(entry.i+','+entry.j,t);
     }
+    lastFeatures=polygons;
     for(const {i,j,key} of [...entries].sort((a,b)=>a.size-b.size)){
       const adjacent=[[i-1,j],[i+1,j],[i,j+1],[i,j-1]].map(v=>tiles.get(v.join(',')));
       shape(meshes.get(key),options,adjacent);

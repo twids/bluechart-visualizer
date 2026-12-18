@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod assets;
 mod catalog;
 mod chart;
 mod format;
@@ -95,6 +96,7 @@ struct Query {
     bits: Option<String>,
     fishing: Option<String>,
     compact: Option<String>,
+    prefetch: Option<String>,
     client: Option<String>,
     generation: Option<String>,
     overlays: Option<String>,
@@ -173,42 +175,6 @@ fn error(status: StatusCode, msg: &str) -> Response {
         false,
     )
 }
-fn script(path: &str) -> Option<&'static [u8]> {
-    macro_rules! assets {
-        ($($name:literal),+ $(,)?) => {
-            match path {
-                $(concat!("/", $name) => Some(include_bytes!(concat!("../web/", $name))),)+
-                _ => None,
-            }
-        };
-    }
-    assets!(
-        "app.js",
-        "i18n.js",
-        "shell.js",
-        "features.js",
-        "view.js",
-        "gestures.js",
-        "photos.js",
-        "routing.js",
-        "voyages.js",
-        "route-panel.js",
-        "places.js",
-        "place-panel.js",
-        "measure.js",
-        "compare.js",
-        "imagery.js",
-        "flight.js",
-        "profile-data.js",
-        "profile.js",
-        "terrain.js",
-        "terrain-grid.js",
-        "relief.js",
-        "marks.js",
-        "vendor/three.module.min.js",
-        "vendor/three.core.min.js",
-    )
-}
 fn grid_size(value: Option<&str>) -> Result<usize> {
     match value {
         None | Some("49") => Ok(49),
@@ -236,21 +202,17 @@ async fn handle(
         return error(StatusCode::METHOD_NOT_ALLOWED, "Only GET is supported");
     }
     let gzip = gzip_allowed(&headers);
+    if let Some(asset) = assets::serve(uri.path(), gzip) {
+        return asset;
+    }
     match uri.path() {
         "/" => {
             return response(
                 StatusCode::OK,
-                include_bytes!("../web/index.html").to_vec(),
+                assets::index().as_bytes().to_vec(),
                 "text/html; charset=utf-8",
                 gzip,
             )
-        }
-        "/style.css" => {
-            return response(StatusCode::OK, include_bytes!("../web/style.css").to_vec(), "text/css; charset=utf-8", gzip)
-        }
-        // Keep the embedded asset allowlist explicit. No filesystem paths from requests.
-        path if script(path).is_some() => {
-            return response(StatusCode::OK, script(path).unwrap().to_vec(), "text/javascript; charset=utf-8", gzip)
         }
         "/api/build-status" => {
             return response(StatusCode::OK, json!({"search": app.search_building.load(Ordering::Relaxed), "overview": app.overview_building.load(Ordering::Relaxed)}).to_string().into_bytes(), "application/json; charset=utf-8", false)
@@ -465,7 +427,29 @@ async fn handle(
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let token = if client.is_empty() {
+    let preview = q.prefetch.as_deref() == Some("1");
+    let speculative = preview || q.prefetch.as_deref() == Some("warm");
+    let skip = || {
+        response(
+            StatusCode::NO_CONTENT,
+            Vec::new(),
+            "application/json",
+            false,
+        )
+    };
+    let token = if speculative {
+        // Never queue a speculative read behind normal map work. Only an
+        // already completed viewport may use its generation for lookahead.
+        let latest = app.latest.lock().unwrap();
+        let token = latest
+            .peek(&client)
+            .filter(|v| v.load(Ordering::SeqCst) == generation);
+        if bits < 18 || !overlays.is_empty() {
+            return skip();
+        }
+        let Some(token) = token else { return skip() };
+        token.clone()
+    } else if client.is_empty() {
         Arc::new(AtomicU64::new(generation))
     } else {
         let mut latest = app.latest.lock().unwrap();
@@ -482,13 +466,20 @@ async fn handle(
     };
     let cancelled = || token.load(Ordering::SeqCst) != generation;
     // A stale queued request must never start a decoder.
-    let acquire = app.slots.clone().acquire_owned();
-    tokio::pin!(acquire);
-    let permit = loop {
-        if cancelled() {
-            return error(StatusCode::CONFLICT, "Superseded map request");
+    let permit = if speculative {
+        match app.slots.clone().try_acquire_owned() {
+            Ok(permit) if app.slots.available_permits() > 0 => permit,
+            _ => return skip(),
         }
-        tokio::select! {p=&mut acquire=>match p{Ok(p)=>break p,Err(_)=>return error(StatusCode::SERVICE_UNAVAILABLE,"Server shutting down")},_=tokio::time::sleep(std::time::Duration::from_millis(25))=>{}}
+    } else {
+        let acquire = app.slots.clone().acquire_owned();
+        tokio::pin!(acquire);
+        loop {
+            if cancelled() {
+                return error(StatusCode::CONFLICT, "Superseded map request");
+            }
+            tokio::select! {p=&mut acquire=>match p{Ok(p)=>break p,Err(_)=>return error(StatusCode::SERVICE_UNAVAILABLE,"Server shutting down")},_=tokio::time::sleep(std::time::Duration::from_millis(25))=>{}}
+        }
     };
     let catalog = app.catalog.clone();
     let task = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
@@ -497,11 +488,20 @@ async fn handle(
         ensure!(!cancel(), "Superseded map request");
         let started = std::time::Instant::now();
         let chart = catalog.entries[index].chart.as_ref().unwrap();
-        let mut payload = if intersects(bbox, chart.coverage) {
+        if speculative {
+            if contains(chart.coverage, bbox) {
+                if let Some(data) = chart.prefetch(bbox, bits, fishing, preview, &cancel)? {
+                    return Ok(serde_json::to_vec(&data)?);
+                }
+            }
+            return Ok(Vec::new());
+        }
+        let (mut payload, prepared) = if intersects(bbox, chart.coverage) {
             let c = chart.coverage;
-            chart.features([bbox[0].max(c[0]), bbox[1].max(c[1]), bbox[2].min(c[2]), bbox[3].min(c[3])], bits, fishing, &cancel)?
+            let clipped = [bbox[0].max(c[0]), bbox[1].max(c[1]), bbox[2].min(c[2]), bbox[3].min(c[3])];
+            chart.map_features(clipped, bits, fishing, &cancel, 180, compact)?
         } else {
-            json!({"features": [], "warnings": ["Outside chart coverage."], "stats": {}, "chart_id": chart.id, "chart_title": chart.img.title})
+            (json!({"features": [], "warnings": ["Outside chart coverage."], "stats": {}, "chart_id": chart.id, "chart_title": chart.img.title}), None)
         };
         // An ordinary map can straddle the chart boundary. Routing needs to
         // know when some of its search area was never checked for obstacles.
@@ -533,20 +533,18 @@ async fn handle(
             }
             payload["stats"]["features"] = json!(payload["features"].as_array().unwrap().len());
         }
-        if compact {
+        if compact && prepared.is_none() {
             for feature in payload["features"].as_array_mut().unwrap() {
-                let f = feature.as_object_mut().unwrap();
-                f.retain(|k, _| ["kind", "type", "label", "tile", "depth_m", "symbol_detail", "coords"].contains(&k.as_str()));
-                if let Some(points) = f.get_mut("coords").and_then(Value::as_array_mut) {
-                    for p in points { for v in p.as_array_mut().unwrap() { *v = json!((v.as_f64().unwrap() * 1e6).round() / 1e6); } }
-                }
+                chart::compact_feature(feature);
             }
         }
         ensure!(!cancel(), "Superseded map request");
         if payload["stats"]["features"].is_number() { payload["stats"]["seconds"] = json!(started.elapsed().as_secs_f64()); }
+        if let Some(rows) = prepared { return rows.finish(&payload); }
         Ok(serde_json::to_vec(&payload)?)
     }).await;
     match task {
+        Ok(Ok(bytes)) if speculative && bytes.is_empty() => skip(),
         Ok(Ok(bytes)) => response(
             StatusCode::OK,
             bytes,

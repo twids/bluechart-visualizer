@@ -244,6 +244,156 @@ fn catalog_chart(path: &std::path::Path, bounds: Bounds) {
     std::fs::write(path, data).unwrap();
 }
 
+fn synthetic_overview(path: &std::path::Path, prefix: &str) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE overview(id INTEGER PRIMARY KEY,level INTEGER,payload TEXT);
+         CREATE INDEX level_idx ON overview(level);
+         CREATE VIRTUAL TABLE bounds USING rtree(id,west,east,south,north);",
+    )
+    .unwrap();
+    for (level, west) in [(13, 1.00000001), (13, 4.0), (15, 1.0), (17, 1.0)] {
+        let payload = json!({
+            "kind":"polygon", "type":0x10101, "tile":"MTEST",
+            "bbox":[west,0.,west+1.,1.], "coords":[[west,0.],[west+1.,0.],[west,0.99999997]],
+            "label":format!("{prefix} {level}"), "label_ref":47, "label_mode":"test"
+        });
+        db.execute(
+            "INSERT INTO overview(level,payload) VALUES (?,?)",
+            rusqlite::params![level, payload.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bounds VALUES (?,?,?,0,1)",
+            rusqlite::params![db.last_insert_rowid(), west, west + 1.],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn prepared_overview_matches_sqlite_windows_levels_and_compact_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("base.img");
+    let path = dir.path().join("map.sqlite3");
+    catalog_chart(&file, [-12., -12., 12., 12.]);
+    synthetic_overview(&path, "Ön \"1\"");
+    let chart = Chart::open(
+        &file,
+        "base".into(),
+        None,
+        Arc::new(Mutex::new(GeometryCache::new())),
+    )
+    .unwrap();
+    let full = chart.coverage;
+    let (missing, data) = chart
+        .map_features(full, 24, false, &|| false, 180, true)
+        .unwrap();
+    assert!(data.is_none());
+    assert!(missing["warnings"]
+        .to_string()
+        .contains("Overview cache missing"));
+    chart.publish_overview(&path);
+    let (cold, data) = chart
+        .map_features([0., 0., 6., 1.], 15, false, &|| false, 180, true)
+        .unwrap();
+    assert!(data.is_none());
+    assert!(cold["stats"].get("overview_memory").is_none());
+    assert_eq!(cold["stats"]["features"], 1);
+    assert!(overview::lookup(&chart, 1, 15).is_none());
+    chart.warm_overview(&|| false);
+    for (bbox, bits, expected, count) in [
+        (full, 24, 13, 2),
+        // The RTree rounds west outwards. A comparison with the original f64
+        // feature extent would incorrectly drop this boundary intersection.
+        ([0.5, 0., 1., 1.], 14, 14, 1),
+        ([2.5, 0., 3.5, 1.], 13, 13, 0),
+        ([0., 0., 6., 1.], 24, 15, 1),
+    ] {
+        for fishing in [false, true] {
+            let mut reference = chart.features(bbox, bits, fishing, &|| false).unwrap();
+            for f in reference["features"].as_array_mut().unwrap() {
+                chart::compact_feature(f);
+            }
+            let (mut payload, data) = chart
+                .map_features(bbox, bits, fishing, &|| false, 180, true)
+                .unwrap();
+            payload["coverage_clipped"] = json!(fishing);
+            let bytes = data.unwrap().finish(&payload).unwrap();
+            let actual: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(actual["features"], reference["features"]);
+            assert_eq!(actual["warnings"], reference["warnings"]);
+            assert_eq!(actual["chart_id"], "base");
+            assert_eq!(actual["coverage_clipped"], fishing);
+            assert_eq!(actual["stats"]["overview_cache"], true);
+            assert_eq!(actual["stats"]["overview_memory"], true);
+            assert_eq!(actual["stats"]["effective_bits"], expected);
+            assert_eq!(actual["stats"]["features"], count);
+            assert_eq!(actual["stats"]["subdivisions"], 0);
+            if count > 0 {
+                assert!(actual["features"][0].get("label_ref").is_none());
+                assert_eq!(actual["features"][0]["coords"][2][1], 1.0);
+            }
+        }
+    }
+    let small = [0., 0., 2., 1.];
+    let (plain, data) = chart
+        .map_features(small, 17, true, &|| false, 180, true)
+        .unwrap();
+    assert!(data.is_none());
+    assert_eq!(plain["stats"]["overview_cache"], true);
+    assert_eq!(plain["features"][0]["label"], "Ön \"1\" 17");
+    let full_payload = chart.features(full, 13, false, &|| false).unwrap();
+    assert_eq!(full_payload["features"][0]["label_ref"], 47);
+    assert!(full_payload["stats"].get("overview_memory").is_none());
+}
+
+#[test]
+fn overview_memory_retries_after_cancel_and_isolates_publications() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("base.img");
+    let first = dir.path().join("first.sqlite3");
+    let second = dir.path().join("second.sqlite3");
+    catalog_chart(&file, [-12., -12., 12., 12.]);
+    synthetic_overview(&first, "First");
+    synthetic_overview(&second, "Second");
+    let cache = Arc::new(Mutex::new(GeometryCache::new()));
+    let a = Chart::open(&file, "a".into(), None, cache.clone()).unwrap();
+    let b = Chart::open(&file, "b".into(), None, cache).unwrap();
+    a.publish_overview(&first);
+    b.publish_overview(&second);
+    let reads = std::cell::Cell::new(0);
+    let cancel = || {
+        reads.set(reads.get() + 1);
+        reads.get() >= 3
+    };
+    assert!(overview::prepare(&a, &first, 1, 13, &cancel).is_err());
+    let rows = overview::prepare(&a, &first, 1, 13, &|| false)
+        .unwrap()
+        .unwrap();
+    assert!(rows.select(a.coverage, &|| true).is_err());
+    assert!(Arc::ptr_eq(
+        &rows,
+        &overview::prepare(&a, &first, 1, 13, &|| false)
+            .unwrap()
+            .unwrap()
+    ));
+    let label = |chart: &Chart| {
+        let (payload, data) = chart
+            .map_features(chart.coverage, 13, false, &|| false, 180, true)
+            .unwrap();
+        let bytes = data.unwrap().finish(&payload).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["features"][0]["label"].clone()
+    };
+    assert_eq!(label(&a), "First 13");
+    b.warm_overview(&|| false);
+    assert_eq!(label(&b), "Second 13");
+    a.publish_overview(&second);
+    assert!(overview::lookup(&a, 2, 13).is_none());
+    a.warm_overview(&|| false);
+    assert_eq!(label(&a), "Second 13");
+}
+
 #[test]
 fn catalog_auto_and_bad_extras() {
     let dir = tempfile::tempdir().unwrap();
@@ -308,6 +458,83 @@ fn catalog_auto_and_bad_extras() {
     );
 }
 
+fn api_fixture(catalog: Catalog, root: &std::path::Path) -> App {
+    App {
+        catalog: Arc::new(catalog),
+        search_root: root.into(),
+        search_building: Arc::new(AtomicBool::new(false)),
+        overview_building: Arc::new(AtomicBool::new(false)),
+        search_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        hosts: Arc::new(vec!["localhost".into()]),
+        slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        latest: Arc::new(Mutex::new(lru::LruCache::new(
+            NonZeroUsize::new(2).unwrap(),
+        ))),
+    }
+}
+
+#[tokio::test]
+async fn lookahead_yields_to_map_reads_and_never_owns_a_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("base.img");
+    catalog_chart(&file, [17., 58., 19., 60.]);
+    let catalog = Catalog::discover(
+        Some(&file),
+        &[root.to_path_buf()],
+        root,
+        None,
+        None,
+        Arc::new(Mutex::new(GeometryCache::new())),
+    )
+    .unwrap();
+    let app = api_fixture(catalog, root);
+    async fn request(app: &App, params: &str) -> StatusCode {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost".parse().unwrap());
+        handle(
+            State(app.clone()),
+            Method::GET,
+            "/api/features".parse().unwrap(),
+            headers,
+            RawQuery(Some(format!(
+                "chart=auto&bbox=18,59,18.1,59.1&client=test&{params}"
+            ))),
+        )
+        .await
+        .status()
+    }
+    assert_eq!(
+        request(&app, "generation=8&prefetch=warm").await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(app.latest.lock().unwrap().is_empty());
+    assert_eq!(request(&app, "generation=4").await, StatusCode::OK);
+    let permit = app.slots.clone().acquire_owned().await.unwrap();
+    for mode in ["1", "warm"] {
+        assert_eq!(
+            request(&app, &format!("generation=4&prefetch={mode}")).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(app.slots.available_permits(), 1);
+    }
+    drop(permit);
+    assert_eq!(
+        request(&app, "generation=4&bits=13&prefetch=1").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, "generation=8&prefetch=1").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(request(&app, "generation=5").await, StatusCode::OK);
+    assert_eq!(
+        request(&app, "generation=4&prefetch=warm").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(request(&app, "generation=4").await, StatusCode::CONFLICT);
+}
+
 #[tokio::test]
 async fn search_api_scope_and_unavailable_indexes() {
     let dir = tempfile::tempdir().unwrap();
@@ -355,18 +582,7 @@ async fn search_api_scope_and_unavailable_indexes() {
         .unwrap()
         .id
         .clone();
-    let app = App {
-        catalog: Arc::new(catalog),
-        search_root: root.into(),
-        search_building: Arc::new(AtomicBool::new(false)),
-        overview_building: Arc::new(AtomicBool::new(false)),
-        search_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-        hosts: Arc::new(vec!["localhost".into()]),
-        slots: Arc::new(tokio::sync::Semaphore::new(2)),
-        latest: Arc::new(Mutex::new(lru::LruCache::new(
-            NonZeroUsize::new(2).unwrap(),
-        ))),
-    };
+    let app = api_fixture(catalog, root);
     async fn request(app: &App, raw: &str, host: &str, method: Method) -> (StatusCode, Value) {
         let mut headers = HeaderMap::new();
         headers.insert("host", host.parse().unwrap());

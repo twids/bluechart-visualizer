@@ -15,6 +15,13 @@ high-resolution mask uses the ordered land and depth polygons to retain small
 islands, even when DEM nodes miss them. Elevation tapers near the shoreline to
 limit discrepancies. Heights and coastline data can still disagree.
 
+The browser starts reading heights while the 3D engine loads. It prioritises
+the centre and adds tiles over several frames. Overlapping terrain stays
+visible during a pan. Each mesh can be reused while its elevation grid and
+the ordered polygon types and coordinates within its mask margin are unchanged.
+During camera movement the renderer limits the pixel count and pauses detailed
+contours. Full resolution and inspection return once the camera settles.
+
 Surface mode keeps the water level and uses depth shading. Seabed mode displaces
 the bottom and shows contours interpolated from the elevation field. Ray picking
 reports the underlying model value before vertical exaggeration. Chart soundings
@@ -113,7 +120,10 @@ plausible bounds and an associated footprint. Empty polygons are omitted.
 Partial footprints are clipped to their chart polygons. The reader validates
 bounded JPEG payloads before serving them. Harbour photos use a separate path.
 
-The viewer draws the coarse imagery before finer insets. It uses a projected
+The viewer decodes up to three independent images at a time, starting near
+the centre. Where images overlap, the coarse imagery is drawn before finer
+insets. The mosaic updates as images arrive, with intermediate updates at
+least 150 ms apart and a final update on completion. It uses a projected
 mosaic for the current view and aligns its texture to the 3D surface. Only the
 chart supplies this imagery. Internal agreement between records does not
 verify absolute registration, acquisition date or the sensor used.

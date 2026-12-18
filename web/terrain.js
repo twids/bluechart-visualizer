@@ -7,7 +7,7 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   const cache=new Map();
   let active=[], previous=[], renderer=null, chart=null, sequence=0, controller=null;
   let mode='surface', lost=false, visible=false, points=[], polygons=[], loading=null;
-  let marks=new Map(), ready=false;
+  let marks=new Map(),ready=false,stageFrame=null;
   const isOn=()=>enabled() && toggle.checked;
   function report(text,state,busy=false) {
     status.dataset.coverage=state;
@@ -16,6 +16,8 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   }
   function cancel(){
     sequence++;controller?.abort();controller=null;
+    if(stageFrame!==null)cancelAnimationFrame(stageFrame);
+    stageFrame=null;
     status.setAttribute('aria-busy','false');
   }
   function clear(){
@@ -28,23 +30,33 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     visible=false;ready=false;marks.clear();target.dataset.renderer='flat';
     report(reason,'unavailable');
   }
+  class ModuleUnavailable extends Error {}
   async function ensureRenderer(){
     if(lost)throw Error('WebGL unavailable');
     if(renderer)return renderer;
-    if(!loading)loading=import('./relief.js').then(module=>{
+    if(!loading)loading=import('./relief.js').catch(error=>{
+      // A tab can outlive the versioned URL of a lazily loaded module.
+      throw new ModuleUnavailable(error.message);
+    }).then(module=>{
       renderer=module.createRelief({
         onLoss(){
           lost=true;cancel();fallback('WebGL unavailable · chart plane.');redraw();
         },
         onRestore(){
-          lost=false;renderer?.clear();if(chart)load(chart);
+          lost=false;renderer?.clear();active=[];previous=[];
+          if(chart)load(chart);
         }
       });
       return renderer;
     }).finally(()=>{loading=null});
     return loading;
   }
-  async function read(id,tile,signal) {
+  function prepare(){
+    // Load the bundled engine in parallel with the viewport request.
+    // load() handles unsupported hardware and the chart-plane fallback.
+    if(isOn()&&!lost&&!renderer&&!loading)ensureRenderer().catch(()=>{});
+  }
+  async function read(id,tile,signal,priority='auto') {
     const key=id+':'+tile.key;
     if(cache.has(key)){
       const grid=cache.get(key);
@@ -52,7 +64,7 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
       return grid;
     }
     const query=new URLSearchParams({chart:id,bbox:tile.bounds.join(','),size:tile.size});
-    const response=await fetch('/api/terrain?'+query,{signal});
+    const response=await fetch('/api/terrain?'+query,{signal,priority});
     if(!response.ok)throw Error('Terrain unavailable');
     const data=await response.json();
     if(data.chart_id && data.chart_id!==id)throw Error('Chart changed');
@@ -85,35 +97,73 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     controller=new AbortController();
     const signal=controller.signal;
     report('Loading terrain and seabed…','loading',true);
-    try{await ensureRenderer()}
-    catch{
-      if(request===sequence){fallback('WebGL unavailable · chart plane.');redraw()}
-      return;
+    // Keep matching meshes on screen while the leading edge is read. The
+    // plan is already sorted by distance from the centre of the camera.
+    const retained=new Map(active.map(t=>[t.key,t.grid]));
+    const complete=new Map(),shown=new Set(),pending=[];
+    for(const t of tiles){
+      if(retained.has(t.key)){
+        complete.set(t.key,{...t,grid:retained.get(t.key)});shown.add(t.key);
+      }else pending.push(t);
     }
-    if(request!==sequence)return;
-    let next=0,failed=0;
-    const complete=[];
+    active=[...complete.values()];previous=active;
+    ready=active.length>0;
+    let next=0,failed=0,engineReady=false,finished=false;
+    function scheduleStage(){
+      if(engineReady&&!signal.aborted&&stageFrame===null)stageFrame=requestAnimationFrame(publish);
+    }
+    function publish(){
+      stageFrame=null;
+      if(signal.aborted||request!==sequence||!isOn())return;
+      const received=tiles.map(t=>complete.get(t.key)).filter(Boolean);
+      const waiting=received.filter(t=>t.grid.available&&!shown.has(t.key));
+      // Giving the centre its own frame avoids one large initial mesh build.
+      const count=shown.size?3:2;
+      for(const entry of waiting.slice(0,count))shown.add(entry.key);
+      previous=received.filter(t=>!t.grid.available||shown.has(t.key));
+      active=previous.filter(t=>t.grid.available);
+      ready=active.length>0;
+      if(waiting.length>count)scheduleStage();
+      else if(finished)finish(previous,failed);
+      if(waiting.length||finished||coverage.checked)redraw();
+    }
     async function worker(){
-      while(next<tiles.length && !signal.aborted){
-        const tile=tiles[next++];
+      while(next<pending.length&&!signal.aborted){
+        const tile=pending[next++];
         try{
           const grid=await read(id,tile,signal);
           if(signal.aborted)return;
-          complete.push({...tile,grid});
+          complete.set(tile.key,{...tile,grid});
         }catch(error){
           if(signal.aborted)return;
           failed++;
           // Display the gap, but allow a transient failure to be retried.
-          complete.push({...tile,grid:{bounds:tile.bounds,width:2,height:2,available:0,
+          complete.set(tile.key,{...tile,grid:{bounds:tile.bounds,width:2,height:2,available:0,
             elevations_m:[null,null,null,null]}});
         }
+        scheduleStage();
       }
     }
-    await Promise.all([worker(),worker()]);
-    if(request!==sequence || !isOn())return;
-    previous=complete;
-    active=complete.filter(t=>t.grid.available);
-    ready=active.length>0;
+    if(!pending.length&&renderer&&!lost){finish(active,0);return}
+    const reads=Promise.all([worker(),worker()]);
+    try{await ensureRenderer()}
+    catch(error){
+      if(request===sequence){
+        cancel();
+        fallback(error instanceof ModuleUnavailable?'Could not load 3D. Reload the page to try again.':'WebGL unavailable · chart plane.');
+        redraw();
+      }
+      return;
+    }
+    if(signal.aborted)return;
+    engineReady=true;
+    if(complete.size>shown.size)scheduleStage();
+    await reads;
+    if(signal.aborted)return;
+    finished=true;scheduleStage();
+  }
+  function finish(complete,failed){
+    controller=null;
     if(!ready){
       renderer?.clear();
       report(failed?'Heights unavailable here · chart plane.':'No DEM heights in this area · chart plane.',failed?'unavailable':'none');
@@ -124,7 +174,6 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
       if(spacing.length)label+=' · ~'+Math.round(Math.max(...spacing))+' m source spacing';
       report(label,partial?'partial':'full');
     }
-    redraw();
   }
   function showGaps(ctx,camera){
     if(!coverage.checked)return;
@@ -151,13 +200,13 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     }
     ctx.restore();
   }
-  function draw(ctx,camera,layers,aerial=null){
+  function draw(ctx,camera,layers,aerial=null,moving=false){
     marks.clear();visible=false;target.dataset.renderer='flat';
     if(!isOn())return;
     if(renderer && !lost && ready){
       try{
         marks=renderer.render(ctx,camera,active,polygons,points,{
-          ...layers, aerial, bottom:mode==='seabed', heightScale:+scale.value,
+          ...layers, aerial, moving, bottom:mode==='seabed', heightScale:+scale.value,
           depthScale:+depth.value, night:document.documentElement.dataset.theme==='dark'
         });
         visible=true;target.dataset.renderer='webgl';
@@ -216,7 +265,12 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     await Promise.all([worker(),worker()]);
     return {points,spacing};
   }
-  return {load,draw,clear,cancel,configure,state,transect,
+  async function prefetch(id,next,signal){
+    if(!isOn()||id!==chart||!ready||lost||signal.aborted)return;
+    const extra=TerrainGrid.plan(next).find(t=>!cache.has(id+':'+t.key));
+    if(extra)await read(id,extra,signal,'low');
+  }
+  return {load,draw,clear,cancel,configure,state,transect,prefetch,prepare,
     get ready(){return ready&&isOn()&&!lost},
     symbol:f=>marks.get(f),
     offset:(p,anchor)=>visible?renderer.offset(p,anchor):0,

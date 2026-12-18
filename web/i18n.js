@@ -271,6 +271,7 @@ const ChartI18n = (() => {
 
     // Chart selection, progress and warnings from the local chart reader.
     'Reading chart tiles…': 'Läser sjökortsrutor…',
+    'Reading speed details…': 'Läser uppgifter om fartområden…',
     'Loading selected chart…': 'Läser in valt sjökort…',
     'Active: {title}': 'Aktivt sjökort: {title}',
     'Showing with limitations': 'Visas med begränsningar',
@@ -363,6 +364,7 @@ const ChartI18n = (() => {
 
     // Terrain, speed and inspection.
     'WebGL unavailable · chart plane.': 'WebGL är inte tillgängligt · visar plant sjökort.',
+    'Could not load 3D. Reload the page to try again.': 'Det gick inte att läsa in 3D. Ladda om sidan för att försöka igen.',
     'Chart plane · relief disabled.': 'Plant sjökort · terrängvisning avstängd.',
     'Heights appear in 3D view.': 'Höjder visas i 3D-vyn.',
     'No DEM heights in this area · chart plane.': 'Höjdmodell saknas här · visar plant sjökort.',

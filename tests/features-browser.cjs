@@ -207,7 +207,7 @@ const server=http.createServer((req,res)=>{
   await page.touchscreen.tap(...await page.evaluate(()=>{const [x,y]=screen([18.02,59.07]),r=document.getElementById('chart').getBoundingClientRect();return [r.left+x,r.top+y]}));
   assert.match(await tip.innerText(),/Dangerous rock/);
   // The same inspector and geographic coordinates must work in perspective.
-  async function settled(action){const response=page.waitForResponse(r=>r.url().includes('/api/features')&&r.status()===200);await action();await (await response).finished();await page.waitForFunction(()=>document.getElementById('map-loading').hidden)}
+  async function settled(action){const response=page.waitForResponse(r=>r.url().includes('/api/features')&&!new URL(r.url()).searchParams.has('prefetch')&&r.status()===200);await action();await (await response).finished();await page.waitForFunction(()=>document.getElementById('map-loading').hidden)}
   await settled(()=>page.locator('#view-3d').click());
   assert.equal(await page.locator('#view-3d').getAttribute('aria-pressed'),'true');
   for(const angle of [0,30,60]){
@@ -250,7 +250,7 @@ const server=http.createServer((req,res)=>{
   await settled(()=>page.locator('#view-3d').click());
   assert.equal(await page.locator('#view-tilt').isVisible(),false);
   await settled(()=>page.locator('#reset').click());
-  const resized=page.waitForResponse(response=>response.url().includes('/api/features')&&response.status()===200);
+  const resized=page.waitForResponse(response=>response.url().includes('/api/features')&&!new URL(response.url()).searchParams.has('prefetch')&&response.status()===200);
   await page.setViewportSize({width:700,height:760});await (await resized).finished();
   await page.waitForFunction(()=>document.getElementById('map-loading').hidden);
   await hover([18.08,59.06]);
@@ -275,7 +275,19 @@ const server=http.createServer((req,res)=>{
    await detailPage.goto(`http://127.0.0.1:${server.address().port}/?chart=test&lon=18.02&lat=59.015&scale=62988&view=2d`);
    await detailPage.waitForFunction(()=>document.getElementById('status').textContent==='Chart loaded');
    assert.equal(await detailPage.evaluate(()=>speedAreas.some(f=>f.label==='MAX 7 KN 15/5 - 31/8')),false,'coarse main response omits the detailed area');
-   await detailPage.locator('[data-layer="speedAreas"]').click();await detailPage.locator('#speed-accept').click();
+   let release;
+   const delayed=new Promise(resolve=>{release=resolve});
+   await detailPage.route('**/api/features?**',async route=>{
+    if(new URL(route.request().url()).searchParams.get('client')?.endsWith('-speed-0'))await delayed;
+    await route.continue();
+   });
+   try{
+    await detailPage.locator('[data-layer="speedAreas"]').click();await detailPage.locator('#speed-accept').click();
+    await detailPage.waitForFunction(()=>document.getElementById('status').textContent==='Reading speed details…');
+    assert.equal(await detailPage.locator('#chart').getAttribute('aria-busy'),'false','base chart ready before extra speed layers');
+    assert.equal(await detailPage.locator('#map-loading').isHidden(),true);
+    assert(await detailPage.evaluate(()=>rendered&&rendered.canvas.width>0));
+   }finally{release()}
    await detailPage.waitForFunction(()=>speedAreas.some(f=>f.label==='MAX 7 KN 15/5 - 31/8'));
    assert.equal(speedDetailReads,4,'all four bounded detail reads complete');
    assert.match(await detailPage.locator('#speed-here').innerText(),/MAX 7 KN 15\/5 - 31\/8/,'centre label remains visible when area edges are outside the viewport');

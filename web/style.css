@@ -147,6 +147,7 @@ button[data-icon] svg{width:20px;height:20px;fill:none;stroke:currentColor;strok
 #place-query::placeholder{color:var(--muted)}
 #place-query:placeholder-shown+#search-clear{visibility:hidden}
 #search-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#search-status:empty{display:none}
 #search-suggestions,.place-search:focus-within:has(#place-query[aria-expanded=false]:not(:placeholder-shown)) #search-status{clip-path:none;position:absolute;top:calc(100% + 6px);left:0;right:0;width:auto;height:auto;background:var(--paper);border:1px solid var(--edge);border-radius:10px;box-shadow:var(--shadow);overflow:hidden}
 .place-search:focus-within:has(#place-query[aria-expanded=false]:not(:placeholder-shown)) #search-status{padding:10px 14px}
 #search-results,#full-search-results,#photo-list{list-style:none;padding:0;margin:0}
@@ -244,6 +245,7 @@ main{grid-area:map;display:flex;flex-direction:column;min-width:0;min-height:0}
 #coords{white-space:pre}
 #map-loading,#location-status,#speed-here,#empty{position:absolute;pointer-events:none;max-width:60%;left:50%;transform:translateX(-50%);z-index:4;font-size:12px;padding:8px 13px;text-align:center;font-weight:550}
 #map-loading{bottom:52px;display:flex;align-items:center;gap:10px}
+#map-loading:not([data-visible]){visibility:hidden}
 #speed-here{top:72px;background:var(--warm);color:var(--warn)}
 #location-status{bottom:100px}
 #empty{top:50%;transform:translate(-50%,-50%);pointer-events:auto;font-size:14px;padding:20px}

@@ -1,8 +1,213 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{catalog::Catalog, chart::Chart, img::ReadCache};
+use crate::{
+    catalog::Catalog,
+    chart::{compact_feature, Chart},
+    format::{intersects, Bounds, Feature},
+    img::ReadCache,
+};
 use anyhow::{ensure, Result};
-use serde_json::json;
-use std::path::Path;
+use lru::LruCache;
+use serde_json::{json, Value};
+use std::{path::Path, sync::Arc};
+
+// Shared by all charts. The most detailed overview (17) is too large to
+// prepare speculatively: continue to query its RTree for each viewport.
+const MEMORY_LIMIT: usize = 12 * 1024 * 1024;
+const LEVEL_LIMIT: usize = 8 * 1024 * 1024;
+type Key = (String, u64, u8); // chart revision, publication, SQLite level
+pub struct Memory {
+    // None means a worker is preparing this level or it exceeded the budget.
+    // Other requests can still read their own window directly from SQLite.
+    levels: LruCache<Key, Option<Arc<Prepared>>>,
+    bytes: usize,
+}
+impl Memory {
+    pub fn new() -> Self {
+        Self {
+            levels: LruCache::unbounded(),
+            bytes: 0,
+        }
+    }
+    fn insert(&mut self, key: Key, value: Option<Arc<Prepared>>) {
+        if let Some(Some(old)) = self.levels.pop(&key) {
+            self.bytes -= old.cost();
+        }
+        let cost = value.as_ref().map_or(0, |v| v.cost());
+        while self.bytes + cost > MEMORY_LIMIT || self.levels.len() >= 16 {
+            let Some((_, old)) = self.levels.pop_lru() else {
+                return;
+            };
+            if let Some(old) = old {
+                self.bytes -= old.cost();
+            }
+        }
+        self.bytes += cost;
+        self.levels.put(key, value);
+    }
+}
+
+struct Row {
+    bounds: Bounds,
+    end: usize,
+}
+pub struct Prepared {
+    rows: Box<[Row]>,
+    bytes: Box<[u8]>,
+}
+impl Prepared {
+    fn cost(&self) -> usize {
+        self.bytes.len() + self.rows.len() * std::mem::size_of::<Row>()
+    }
+    fn read(path: &Path, level: u8, cancel: &dyn Fn() -> bool) -> Result<Option<Self>> {
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.execute_batch("PRAGMA cache_size=-2048; PRAGMA query_only=ON;")?;
+        // RTree extents are rounded outwards and describe the original, not
+        // simplified, polygons. Preserve their exact inclusive overlap test.
+        let mut stmt = db.prepare(
+            "SELECT b.west,b.south,b.east,b.north,o.payload
+             FROM overview o JOIN bounds b ON b.id=o.id
+             WHERE o.level=? ORDER BY o.id",
+        )?;
+        let mut query = stmt.query([level])?;
+        let mut rows = Vec::new();
+        let mut bytes = Vec::new();
+        while let Some(row) = query.next()? {
+            ensure!(!cancel(), "Superseded map request");
+            let raw = row.get_ref(4)?.as_str()?;
+            if raw.len() > LEVEL_LIMIT {
+                return Ok(None);
+            }
+            let mut value = serde_json::to_value(serde_json::from_str::<Feature>(raw)?)?;
+            compact_feature(&mut value);
+            serde_json::to_writer(&mut bytes, &value)?;
+            rows.push(Row {
+                bounds: [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?],
+                end: bytes.len(),
+            });
+            if bytes.len() + rows.len() * std::mem::size_of::<Row>() > LEVEL_LIMIT {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            rows: rows.into_boxed_slice(),
+            bytes: bytes.into_boxed_slice(),
+        }))
+    }
+
+    pub fn select(&self, bbox: Bounds, cancel: &dyn Fn() -> bool) -> Result<Compact> {
+        let mut bytes = br#"{"features":["#.to_vec();
+        let mut count = 0;
+        let mut start = 0;
+        for row in &self.rows {
+            ensure!(!cancel(), "Superseded map request");
+            if intersects(row.bounds, bbox) {
+                if count > 0 {
+                    bytes.push(b',');
+                }
+                bytes.extend_from_slice(&self.bytes[start..row.end]);
+                count += 1;
+            }
+            start = row.end;
+        }
+        bytes.push(b']');
+        Ok(Compact { bytes, count })
+    }
+}
+
+// Only the array is pre-encoded. The request keeps its own selection warnings,
+// timing, effective detail and clipping flag, even on a cache hit.
+pub struct Compact {
+    bytes: Vec<u8>,
+    pub count: usize,
+}
+impl Compact {
+    pub fn finish(mut self, payload: &Value) -> Result<Vec<u8>> {
+        for (key, value) in payload.as_object().unwrap() {
+            if key == "features" {
+                continue;
+            }
+            self.bytes.push(b',');
+            serde_json::to_writer(&mut self.bytes, key)?;
+            self.bytes.push(b':');
+            serde_json::to_writer(&mut self.bytes, value)?;
+        }
+        self.bytes.push(b'}');
+        Ok(self.bytes)
+    }
+}
+
+// Never prepare an entire level on a foreground map request. A cold read,
+// another chart, or a revision change should cost only a viewport query.
+pub fn lookup(chart: &Chart, publication: u64, level: u8) -> Option<Arc<Prepared>> {
+    let key = (chart.revision.clone(), publication, level);
+    chart
+        .cache
+        .lock()
+        .unwrap()
+        .overviews
+        .levels
+        .get(&key)?
+        .clone()
+}
+
+pub fn prepare(
+    chart: &Chart,
+    path: &Path,
+    publication: u64,
+    level: u8,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<Arc<Prepared>>> {
+    if level > 15 {
+        return Ok(None);
+    }
+    ensure!(!cancel(), "Superseded map request");
+    let key = (chart.revision.clone(), publication, level);
+    {
+        let mut cache = chart.cache.lock().unwrap();
+        if let Some(hit) = cache.overviews.levels.get(&key) {
+            return Ok(hit.clone());
+        }
+        cache.overviews.insert(key.clone(), None);
+    }
+    // No shared lock during SQLite reads, compacting or viewport filtering.
+    let result = Prepared::read(path, level, cancel);
+    let mut cache = chart.cache.lock().unwrap();
+    if result.is_err() || cancel() {
+        cache.overviews.levels.pop(&key);
+        ensure!(!cancel(), "Superseded map request");
+        // An unrelated bad row must not make an otherwise readable viewport fail.
+        return Ok(None);
+    }
+    let value = result?.map(Arc::new);
+    cache.overviews.insert(key, value.clone());
+    Ok(value)
+}
+
+#[test]
+fn prepared_levels_share_one_memory_budget() {
+    let mut memory = Memory::new();
+    let large = Arc::new(Prepared {
+        rows: Box::new([]),
+        bytes: vec![0; MEMORY_LIMIT / 2 + 1].into_boxed_slice(),
+    });
+    let first = ("a".into(), 1, 13);
+    let second = ("b".into(), 1, 15);
+    memory.insert(first.clone(), Some(large.clone()));
+    memory.insert(second.clone(), Some(large.clone()));
+    assert!(!memory.levels.contains(&first));
+    assert!(memory.levels.contains(&second));
+    assert_eq!(memory.bytes, large.cost());
+    memory.insert(second, None);
+    assert_eq!(memory.bytes, 0);
+    for generation in 2..40 {
+        memory.insert(("a".into(), generation, 13), None);
+    }
+    assert!(memory.levels.len() <= 16);
+}
+
 pub fn simplify(points: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
     if points.len() < 4 {
         return points.to_vec();
@@ -57,7 +262,12 @@ pub fn simplify(points: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
     }
 }
 pub fn ensure_overviews(catalog: &Catalog, cancel: &dyn Fn() -> bool, status: &dyn Fn(bool)) {
-    for entry in &catalog.entries {
+    // Reuse the background builder. Never delay binding the HTTP listener,
+    // and avoid a second warm-up worker competing for the same memory.
+    if let Some(chart) = &catalog.entries[catalog.default].chart {
+        chart.warm_overview(cancel);
+    }
+    for (index, entry) in catalog.entries.iter().enumerate() {
         if cancel() {
             break;
         }
@@ -74,7 +284,12 @@ pub fn ensure_overviews(catalog: &Catalog, cancel: &dyn Fn() -> bool, status: &d
         eprintln!("Overview {}: building missing or invalid cache", entry.name);
         status(true);
         match build_with_cancel(chart, path, cancel) {
-            Ok(()) => chart.publish_overview(path),
+            Ok(()) => {
+                chart.publish_overview(path);
+                if index == catalog.default {
+                    chart.warm_overview(cancel);
+                }
+            }
             Err(error) => eprintln!("Overview {}: build failed: {error:#}", entry.name),
         }
         status(false);

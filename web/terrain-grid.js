@@ -89,16 +89,12 @@ const TerrainGrid = (() => {
     }
     return sum;
   }
-  // Rasterise the decoded areas at much higher resolution than the height
-  // grid. A single tiny island can lie entirely inside a submerged triangle.
-  // Alpha is not used as a validity flag: no-data is independent of land type.
-  function mask(features, bounds, size) {
-    const [west,south,east,north] = bounds, canvas=document.createElement('canvas');
+  // The gutter contributes to the slope at a tile's edge. Use precisely
+  // the same ordered set of polygons for cache validation and painting.
+  function maskInputs(features,bounds,size){
+    const [west,south,east,north]=bounds,polygons=[];
     const top=mercator(north), bottom=mercator(south);
     const pad=20, length=size+pad*2, sx=size/(east-west), sy=size/(top-bottom);
-    canvas.width=canvas.height=length;
-    const ctx=canvas.getContext('2d',{willReadFrequently:true});
-    ctx.fillStyle='rgb(0,0,0)';ctx.fillRect(0,0,length,length);
     for(const f of features) {
       if(f.kind!=='polygon') continue;
       const land=f.type>=0x10100 && f.type<=0x10102;
@@ -111,6 +107,36 @@ const TerrainGrid = (() => {
       }
       const b=f.extents;
       if(b[2]<west-pad/sx||b[0]>east+pad/sx||b[3]<bottom-pad/sy||b[1]>top+pad/sy)continue;
+      polygons.push(f);
+    }
+    return {polygons,west,top,pad,length,sx,sy};
+  }
+  function sameMask(previous,current,bounds,size){
+    if(previous===current)return true;
+    if(!previous||!current)return false;
+    const a=maskInputs(previous,bounds,size).polygons;
+    const b=maskInputs(current,bounds,size).polygons;
+    if(a.length!==b.length)return false;
+    for(let i=0;i<a.length;i++){
+      if(a[i]===b[i])continue;
+      const p=a[i].projected,q=b[i].projected;
+      if(a[i].type!==b[i].type||p.length!==q.length)return false;
+      for(let j=0;j<p.length;j++){
+        if(p[j][0]!==q[j][0]||p[j][1]!==q[j][1])return false;
+      }
+    }
+    return true;
+  }
+  // Rasterise the decoded areas at much higher resolution than the height
+  // grid. A single tiny island can lie entirely inside a submerged triangle.
+  function mask(features,bounds,size){
+    const {polygons,west,top,pad,length,sx,sy}=maskInputs(features,bounds,size);
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=length;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    ctx.fillStyle='rgb(0,0,0)';ctx.fillRect(0,0,length,length);
+    for(const f of polygons){
+      const land=f.type>=0x10100&&f.type<=0x10102;
       ctx.fillStyle=land?'rgb(255,0,0)':f.type===0x10301?'rgb(128,0,0)':'rgb(0,'+((f.type-0x10300)*28)+',0)';
       ctx.beginPath();
       for(const [x,y] of f.projected)ctx.lineTo(pad+(x-west)*sx,pad+(top-y)*sy);
@@ -151,6 +177,6 @@ const TerrainGrid = (() => {
     }
     return {canvas,at,side,pad:pad/length,span:size/length};
   }
-  return {plan,along,valid,sample,mask,metres,mercator,latitude,LIMIT};
+  return {plan,along,valid,sample,mask,sameMask,metres,mercator,latitude,LIMIT};
 })();
 if(typeof module!=='undefined')module.exports=TerrainGrid;
