@@ -10,11 +10,20 @@ use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BinaryHeap,
+    path::{Path, PathBuf},
+};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 const VERSION: i64 = 3;
 const LIMIT: usize = 20;
+// Group before enforcing the public result count. Bound both the SQLite
+// and photo shortlists independently so neither can crowd out the other.
+const CANDIDATES: usize = LIMIT * 8;
+const MAX_ALTERNATIVES: usize = 12;
+const MAX_PHOTOS: usize = 24;
+const GROUP_METRES: f64 = 150.0;
 
 pub fn normalize(text: &str) -> String {
     text.trim()
@@ -223,6 +232,22 @@ struct Place {
     rank: u8,
 }
 
+#[derive(Serialize)]
+struct PlaceGroup {
+    #[serde(flatten)]
+    primary: Place,
+    #[serde(skip_serializing_if = "PlaceGroup::single")]
+    match_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    alternatives: Vec<Place>,
+}
+
+impl PlaceGroup {
+    fn single(count: &usize) -> bool {
+        *count == 1
+    }
+}
+
 fn query_index(
     file: &Path,
     revision: &str,
@@ -265,7 +290,7 @@ fn query_index(
         "SELECT label,normalized,kind,type,lon,lat,bounds,
         {rank} AS rank
         FROM places WHERE {filter}
-        ORDER BY rank,normalized,label,lon,lat,kind,type LIMIT 20"
+        ORDER BY rank,normalized,label,lon,lat,kind,type LIMIT {CANDIDATES}"
     );
     let mut stmt = db.prepare(&sql)?;
     let phrase = format!("\"{}\"", query.replace('"', "\"\""));
@@ -342,6 +367,42 @@ pub fn scope(catalog: &Catalog, requested: Option<&str>) -> Result<Vec<usize>> {
     }
 }
 
+// Compare against the actual representative, not a moving centroid or a
+// chain of neighbours. Keep short names (e.g. O and Ö) distinct even though
+// they match the same accent-insensitive search.
+fn closest<'a>(
+    places: impl Iterator<Item = &'a Place>,
+    label: &str,
+    normalized: &str,
+    [lon, lat]: [f64; 2],
+) -> Option<usize> {
+    let short = normalized.chars().count() < 3;
+    places
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if p.normalized != normalized
+                || (short
+                    && !p
+                        .label
+                        .trim()
+                        .nfc()
+                        .flat_map(char::to_lowercase)
+                        .eq(label.trim().nfc().flat_map(char::to_lowercase)))
+            {
+                return None;
+            }
+            let [x, y] = p.coordinates;
+            let a = ((lat - y).to_radians() / 2.0).sin().powi(2)
+                + y.to_radians().cos()
+                    * lat.to_radians().cos()
+                    * ((lon - x).to_radians() / 2.0).sin().powi(2);
+            let distance = 2.0 * 6_371_008.8 * a.sqrt().asin();
+            (distance <= GROUP_METRES).then_some((i, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
 // Photo points are in separate chart tiles, outside the place-index geometry.
 // Merge their names lazily so existing indexes remain usable and photo-only places
 // are searchable too. Match both name and location to avoid unrelated namesakes.
@@ -349,21 +410,30 @@ fn merge_photos(places: &mut Vec<Place>, photos: &[Photo], id: &str, title: &str
     let original = query.to_lowercase();
     let normalized_query = normalize(query);
     let query = normalized_query.as_str();
-    for photo in photos {
+    let short = query.chars().count() < 3;
+    let mut candidates = BinaryHeap::new();
+    for (i, photo) in photos.iter().enumerate() {
         let normalized = normalize(&photo.label);
-        if if query.chars().count() < 3 {
-            normalized != query
-        } else {
-            !normalized.contains(query)
-        } {
+        if (short && normalized != query) || !normalized.contains(query) {
             continue;
         }
-        let matching = places.iter().position(|p| {
-            p.normalized == normalized
-                && (p.coordinates[0] - photo.coordinates[0])
-                    .hypot(p.coordinates[1] - photo.coordinates[1])
-                    < 0.01
-        });
+        let rank = if short {
+            u8::from(photo.label.to_lowercase() != original)
+        } else if normalized == query {
+            0
+        } else if normalized.starts_with(query) {
+            1
+        } else {
+            2
+        };
+        candidates.push((rank, normalized, i));
+        if candidates.len() > CANDIDATES {
+            candidates.pop();
+        }
+    }
+    for (rank, normalized, i) in candidates.into_sorted_vec() {
+        let photo = &photos[i];
+        let matching = closest(places.iter(), &photo.label, &normalized, photo.coordinates);
         let index = matching.unwrap_or_else(|| {
             let [lon, lat] = photo.coordinates;
             places.push(Place {
@@ -375,21 +445,53 @@ fn merge_photos(places: &mut Vec<Place>, photos: &[Photo], id: &str, title: &str
                 coordinates: photo.coordinates,
                 bounds: [lon, lat, lon, lat],
                 photos: Vec::new(),
-                rank: if query.chars().count() < 3 {
-                    u8::from(photo.label.to_lowercase() != original)
-                } else if normalized == query {
-                    0
-                } else if normalized.starts_with(query) {
-                    1
-                } else {
-                    2
-                },
+                rank,
                 normalized,
             });
             places.len() - 1
         });
-        places[index].photos.push(photo.clone());
+        if places[index].photos.len() < MAX_PHOTOS {
+            places[index].photos.push(photo.clone());
+        }
     }
+}
+
+fn group_places(mut candidates: Vec<(i32, Place)>) -> Vec<PlaceGroup> {
+    candidates.sort_by(|(priority_a, a), (priority_b, b)| {
+        a.rank
+            .cmp(&b.rank)
+            .then(a.normalized.cmp(&b.normalized))
+            .then(a.photos.is_empty().cmp(&b.photos.is_empty()))
+            .then(priority_b.cmp(priority_a))
+            .then(a.label.cmp(&b.label))
+            .then(a.chart_id.cmp(&b.chart_id))
+            .then(a.coordinates[0].total_cmp(&b.coordinates[0]))
+            .then(a.coordinates[1].total_cmp(&b.coordinates[1]))
+    });
+    let mut groups: Vec<PlaceGroup> = Vec::new();
+    for (_, place) in candidates {
+        if let Some(i) = closest(
+            groups.iter().map(|g| &g.primary),
+            &place.label,
+            &place.normalized,
+            place.coordinates,
+        ) {
+            let group = &mut groups[i];
+            group.match_count += 1;
+            // Photo tile IDs are chart-local. Keep the entire alternative so
+            // a gallery always opens with its own source chart and location.
+            if group.alternatives.len() < MAX_ALTERNATIVES {
+                group.alternatives.push(place);
+            }
+        } else if groups.len() < LIMIT {
+            groups.push(PlaceGroup {
+                primary: place,
+                match_count: 1,
+                alternatives: Vec::new(),
+            });
+        }
+    }
+    groups
 }
 
 pub fn search(catalog: &Catalog, root: &Path, indices: &[usize], query: &str) -> Value {
@@ -417,24 +519,19 @@ pub fn search(catalog: &Catalog, root: &Path, indices: &[usize], query: &str) ->
                 c.img.title
             )),
         }
-        results.extend(places);
+        let priority = catalog.entries[i].policy.priority;
+        results.extend(places.into_iter().map(|p| (priority, p)));
     }
-    results.sort_by(|a, b| {
-        a.rank
-            .cmp(&b.rank)
-            .then(a.normalized.cmp(&b.normalized))
-            .then(a.label.cmp(&b.label))
-            .then(a.chart_id.cmp(&b.chart_id))
-            .then(a.coordinates[0].total_cmp(&b.coordinates[0]))
-            .then(a.coordinates[1].total_cmp(&b.coordinates[1]))
-    });
-    results.truncate(LIMIT);
-    json!({"results":results,"warnings":warnings})
+    json!({"results":group_places(results),"warnings":warnings})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn grouped(places: Vec<Place>) -> Vec<PlaceGroup> {
+        group_places(places.into_iter().map(|p| (0, p)).collect())
+    }
+
     #[test]
     fn photo_places_merge_by_name_and_location() {
         let dir = tempfile::tempdir().unwrap();
@@ -559,10 +656,10 @@ mod tests {
             insert(&db, &feature(&format!("Island {i:02}"), i as f64)).unwrap();
         }
         insert(&db, &feature("100%_harbour", 18.)).unwrap();
-        let rows = query_index(&file, "rev", "id", "chart", "island").unwrap();
+        let rows = grouped(query_index(&file, "rev", "id", "chart", "island").unwrap());
         assert_eq!(rows.len(), 20);
-        assert_eq!(rows[0].label, "Island 00");
-        assert_eq!(rows[19].label, "Island 19");
+        assert_eq!(rows[0].primary.label, "Island 00");
+        assert_eq!(rows[19].primary.label, "Island 19");
         assert_eq!(
             query_index(&file, "rev", "id", "chart", "100%_")
                 .unwrap()
@@ -607,13 +704,107 @@ mod tests {
         }
         insert(&db, &feature("Ö", 40.)).unwrap();
         for query in ["Ö", "ö"] {
-            let results = query_index(&file, "rev", "id", "chart", query).unwrap();
-            assert_eq!(results[0].label, "Ö");
+            let results = grouped(query_index(&file, "rev", "id", "chart", query).unwrap());
+            assert_eq!(results[0].primary.label, "Ö");
             assert_eq!(results.len(), 20);
         }
         assert_eq!(
             query_index(&file, "rev", "id", "chart", "O").unwrap()[0].label,
             "O"
         );
+    }
+
+    #[test]
+    fn grouping_precedes_limit_and_keeps_each_gallery_with_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("base.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        schema(&db, "rev").unwrap();
+        for i in 0..35 {
+            insert(&db, &feature("Vaxholm", 18.0 + i as f64 * 0.00004)).unwrap();
+        }
+        insert(&db, &feature("Vaxholm", 19.0)).unwrap();
+        for i in 0..CANDIDATES {
+            insert(&db, &feature(&format!("Vaxholm hamn {i:03}"), 18.0)).unwrap();
+        }
+        let mut base = query_index(&file, "rev", "base", "Base", "vaxholm").unwrap();
+        assert_eq!(base.len(), CANDIDATES);
+        let file = dir.path().join("detail.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        schema(&db, "rev").unwrap();
+        insert(&db, &feature("VAXHOLM", 18.0004)).unwrap();
+        let mut detail = query_index(&file, "rev", "detail", "Detail", "vaxholm").unwrap();
+        let image = |image| Photo {
+            tile: "V".into(),
+            image,
+            label: "Vaxholm".into(),
+            coordinates: [18.0004, 59.0],
+            perspective: false,
+        };
+        merge_photos(&mut base, &[image(7)], "base", "Base", "vaxholm");
+        merge_photos(&mut detail, &[image(8)], "detail", "Detail", "vaxholm");
+        let mut hits: Vec<_> = base.into_iter().map(|p| (0, p)).collect();
+        hits.extend(detail.into_iter().map(|p| (100, p)));
+        let result = serde_json::to_value(group_places(hits)).unwrap();
+        assert_eq!(result.as_array().unwrap().len(), LIMIT);
+        let top = &result[0];
+        assert_eq!(top["chart_id"], "detail");
+        assert_eq!(top["photos"][0]["image"], 8);
+        assert_eq!(top["match_count"], 36);
+        let alternatives = top["alternatives"].as_array().unwrap();
+        assert_eq!(alternatives.len(), MAX_ALTERNATIVES);
+        assert_eq!(alternatives[0]["chart_id"], "base");
+        assert_eq!(alternatives[0]["photos"][0]["image"], 7);
+        assert_eq!(alternatives[0]["coordinates"][0], 18.0004);
+        assert!(alternatives[0].get("alternatives").is_none());
+        assert_eq!(result[1]["coordinates"][0], 19.0);
+        assert!(result[1].get("match_count").is_none());
+        assert!(result[1].get("alternatives").is_none());
+        assert_eq!(result[2]["label"], "Vaxholm hamn 000");
+    }
+
+    #[test]
+    fn groups_do_not_chain_across_a_bay_or_merge_short_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        schema(&db, "rev").unwrap();
+        // About 115 metres between successive points at 59 degrees north.
+        for lon in [18.0, 18.002, 18.004] {
+            insert(&db, &feature("Sundet", lon)).unwrap();
+        }
+        insert(&db, &feature("Sundets brygga", 18.0)).unwrap();
+        insert(&db, &feature("Norra Sundet", 18.0)).unwrap();
+        insert(&db, &feature("O", 18.0)).unwrap();
+        insert(&db, &feature("Ö", 18.0001)).unwrap();
+        let results = grouped(query_index(&file, "rev", "a", "A", "sundet").unwrap());
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].match_count, 2);
+        assert_eq!(results[1].primary.coordinates[0], 18.004);
+        assert_eq!(results[2].primary.rank, 1);
+        assert_eq!(results[3].primary.rank, 2);
+        let results = grouped(query_index(&file, "rev", "a", "A", "Ö").unwrap());
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].primary.label, "Ö");
+    }
+
+    #[test]
+    fn photo_shortlist_retains_late_exact_match_and_bounds_galleries() {
+        let mut places = Vec::new();
+        let mut photos: Vec<_> = (0..CANDIDATES + 2)
+            .map(|i| Photo {
+                tile: "V".into(),
+                image: i as u32,
+                label: "Sundet hamn".into(),
+                coordinates: [18.0, 59.0],
+                perspective: false,
+            })
+            .collect();
+        photos.last_mut().unwrap().label = "Sundet".into();
+        merge_photos(&mut places, &photos, "a", "A", "sundet");
+        let results = grouped(places);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].primary.label, "Sundet");
+        assert_eq!(results[1].primary.photos.len(), MAX_PHOTOS);
     }
 }

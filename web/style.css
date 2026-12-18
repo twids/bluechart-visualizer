@@ -302,3 +302,36 @@ body.map-only{grid-template:"map" minmax(0,1fr) / 100%}
 #remove-saved{width:min(360px,92vw)}
 #remove-saved .row{margin-top:18px}
 #remove-saved button[value=remove]{color:var(--warn);background:var(--warm)}
+
+/* Search, favourites and notes */
+#full-search-results details{margin:0 0 7px;padding:5px 0 8px 10px;border-left:2px solid var(--line);font-size:12px}
+#full-search-results details summary{color:var(--accent);padding:4px}
+.result-count{display:block;color:var(--accent);font-weight:600;margin-top:3px}
+#place-card,#pin-prompt{position:absolute;background:var(--paper);box-shadow:var(--shadow);border:1px solid var(--edge);border-radius:11px;z-index:5}
+#place-card{left:var(--inset);bottom:57px;padding:11px 15px 14px;width:min(286px,calc(100% - 88px));max-height:calc(100% - 138px);overflow:auto;font-size:13px}
+#place-card .panel-heading{margin:0}
+#place-card h2{overflow-wrap:anywhere;font-size:16px}
+#place-card .row{flex-wrap:wrap;gap:5px}
+#place-card button{font-size:12px;padding:7px}
+#place-card p{margin:3px 0}
+#place-coordinates{font-variant-numeric:tabular-nums;user-select:text;cursor:text}
+#place-note{white-space:pre-wrap;max-height:6em;overflow:auto;background:var(--subtle);padding:6px;border-radius:6px}
+#place-copy-status{font-size:12px;color:var(--accent)}
+#pin-form{padding:10px 0}
+#pin-form label{margin:8px 0 3px}
+#pin-form input,#pin-form textarea{width:100%}
+.show-pins{margin-top:12px}
+#pin-markers{position:absolute;inset:0;pointer-events:none;z-index:2}
+.pin{position:absolute;transform:translate(-50%,-90%);height:30px;width:30px;padding:4px;border:2px solid white;border-radius:50%;background:#ffbf59;color:#553b17;box-shadow:var(--shadow);pointer-events:auto}
+.pin svg{fill:currentColor;width:100%;height:100%}
+#map.pinning #chart{cursor:crosshair}
+#pin-prompt{top:72px;left:var(--inset);padding:9px;font-size:13px;max-width:calc(100% - 86px)}
+#cancel-pin{margin-left:5px}
+#remove-pin{width:min(360px,92vw)}
+#remove-pin button[value=remove]{color:var(--warn);background:var(--warm)}
+#saved-places small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#map:has(#place-card:not([hidden])) #route-info{left:auto;right:var(--inset)}
+@media(max-width:980px){
+  #map:has(#place-card:not([hidden])) #route-info{visibility:hidden}
+  #place-card{padding:9px 12px}
+}

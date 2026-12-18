@@ -2,6 +2,7 @@
 'use strict';
 const ChartShell = (() => {
   const paths = {
+    star:'M12 2 15 8.5 22 9.5 17 14.5 18.2 22 12 18.4 5.8 22 7 14.5 2 9.5 9 8.5z',
     layers:'M2 7 12 2l10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5',
     route:'M8 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0 M22 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0 M8 5h9a3.5 3.5 0 1 1 0 7H7a3.5 3.5 0 1 0 0 7h9',
     camera:'M3 6h4l2-3h6l2 3h4q1 0 1 1v12q0 1-1 1H3q-1 0-1-1V7q0-1 1-1 M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0',
@@ -36,8 +37,10 @@ const ChartShell = (() => {
     document.querySelectorAll('button[data-icon]').forEach(el=>icon(el,el.dataset.icon));
     let selected='layers';
     function select(name,open=true){
+      if(open&&body.classList.contains('map-only'))exit();
       if(name!=='search')closeResults();
       selected=name;
+      body.dataset.panel=name;
       for(const tab of tabs){
         const current=tab.dataset.panel===name;
         $(tab.getAttribute('aria-controls')).hidden=!current;

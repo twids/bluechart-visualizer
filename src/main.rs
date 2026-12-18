@@ -192,6 +192,8 @@ fn script(path: &str) -> Option<&'static [u8]> {
         "routing.js",
         "voyages.js",
         "route-panel.js",
+        "places.js",
+        "place-panel.js",
         "terrain.js",
         "terrain-grid.js",
         "relief.js",

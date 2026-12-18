@@ -16,6 +16,8 @@
   <script src="/routing.js" defer></script>
   <script src="/voyages.js" defer></script>
   <script src="/route-panel.js" defer></script>
+  <script src="/places.js" defer></script>
+  <script src="/place-panel.js" defer></script>
   <script src="/shell.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -49,6 +51,7 @@
 <nav class="rail" aria-label="Map tools">
   <button type="button" id="layers-tab" data-panel="layers" aria-controls="panel-layers" aria-expanded="true" data-icon="layers">Layers</button>
   <button type="button" id="route-tab" data-panel="route" aria-controls="panel-route" aria-expanded="false" data-icon="route">Routes</button>
+  <button type="button" id="places-tab" data-panel="places" aria-controls="panel-places" aria-expanded="false" data-icon="star">Places</button>
   <button type="button" id="photos-tab" data-panel="photos" aria-controls="panel-photos" aria-expanded="false" data-icon="camera">Photos</button>
   <button type="button" id="about-tab" data-panel="about" aria-controls="panel-about" aria-expanded="false" data-icon="info">Info</button>
 </nav>
@@ -127,6 +130,33 @@
         <ul class="library" id="route-library"></ul>
       </section>
     </div>
+    <div id="panel-places" class="panel" hidden>
+      <section>
+        <h2>Saved places</h2>
+        <div class="row"><button id="pin-add" type="button" aria-pressed="false">Drop a pin</button></div>
+        <p class="muted">Search for a place, enter coordinates or choose a point on the chart.</p>
+        <p id="place-notice" class="notice" role="status" hidden></p>
+        <form id="pin-form" hidden>
+          <label for="pin-name">Name</label>
+          <input id="pin-name" maxlength="120" autocomplete="off" required>
+          <p id="pin-coordinates" class="muted"></p>
+          <label for="pin-note">Note</label>
+          <textarea id="pin-note" maxlength="1000" rows="3"></textarea>
+          <div class="row">
+            <button type="button" id="pin-cancel">Cancel</button>
+            <button type="submit" class="primary" id="pin-save">Save</button>
+          </div>
+        </form>
+        <label class="show-pins"><input type="checkbox" id="show-pins" checked>Show saved pins</label>
+        <ul class="library" id="saved-places"></ul>
+      </section>
+      <section>
+        <h2>Recent places</h2>
+        <p class="muted">Selections and notes stay in this browser.</p>
+        <ul class="library" id="recent-places"></ul>
+        <button id="clear-history" type="button" hidden>Clear history</button>
+      </section>
+    </div>
     <div id="panel-photos" class="panel" hidden>
   <section><h2>Harbour photographs</h2><label><input id="show-photos" type="checkbox" checked>Aerial photo locations</label><p id="photo-status" role="status">Photographs appear at camera markers.</p><ul id="photo-list" aria-label="Photographs in this view"></ul></section>
     </div>
@@ -186,7 +216,24 @@
       </div>
     </div>
     <div id="tooltip" role="tooltip" hidden></div>
-    <div id="route-context" aria-label="Automatic route" hidden><button id="context-start" type="button">Set route start here</button><button id="context-end" type="button">Set route destination here</button></div>
+    <div id="route-context" aria-label="Map actions" hidden><button id="context-start" type="button">Set route start here</button><button id="context-end" type="button">Set route destination here</button><button id="context-pin" type="button">Save this place</button></div>
+    <div id="pin-markers" hidden></div>
+    <div id="pin-prompt" hidden><span>Choose a point on the chart</span><button type="button" id="cancel-pin">Cancel</button></div>
+    <section id="place-card" aria-labelledby="selected-name" hidden>
+      <div class="panel-heading">
+        <h2 id="selected-name"></h2>
+        <button id="close-place" type="button" class="icon" aria-label="Close place" data-icon="close"></button>
+      </div>
+      <p id="place-coordinates"></p>
+      <p id="place-source" class="muted"></p>
+      <p id="place-note" hidden></p>
+      <div class="row">
+        <button id="place-save" type="button">Save place</button>
+        <button id="place-photos" type="button" hidden>Photos</button>
+        <button id="place-copy" type="button">Copy</button>
+      </div>
+      <p id="place-copy-status" role="status" hidden></p>
+    </section>
     <div id="route-info" aria-label="Route information" hidden>
       <div class="route-info-header"><span id="route-kind">Automatic route</span><button id="route-info-clear" type="button" aria-label="Clear route" title="Clear route">×</button></div>
       <div id="route-distance" hidden><strong id="route-distance-value"></strong><span>nautical miles</span></div>
@@ -212,6 +259,11 @@
 <dialog id="remove-saved" aria-labelledby="remove-heading">
   <h2 id="remove-heading">Delete saved route?</h2>
   <p id="remove-route-name"></p>
+  <form method="dialog" class="row"><button value="cancel" autofocus>Cancel</button><button value="remove">Delete</button></form>
+</dialog>
+<dialog id="remove-pin" aria-labelledby="remove-pin-heading">
+  <h2 id="remove-pin-heading">Delete saved place?</h2>
+  <p id="remove-pin-name"></p>
   <form method="dialog" class="row"><button value="cancel" autofocus>Cancel</button><button value="remove">Delete</button></form>
 </dialog>
 <dialog id="speed-confirm" aria-labelledby="speed-confirm-title" aria-describedby="speed-confirm-message"><h2 id="speed-confirm-title"></h2><p id="speed-confirm-message"></p><div class="speed-confirm-actions"><button id="speed-cancel" type="button">Cancel</button><button id="speed-accept" type="button">I understand</button></div></dialog>
