@@ -11,14 +11,29 @@ const TerrainGrid = (() => {
   const LIMIT = 12;
   const edge = mercator(85);
   function plan(camera) {
-    const [west, south, east, north] = camera.bounds();
+    const corners = [[0,0],[camera.width,0],[camera.width,camera.height],[0,camera.height]]
+      .map(p => camera.ground(...p));
+    // At close range a raised hillside below the chart plane's near edge
+    // can still project into the viewport. Extend only that edge, keeping
+    // the same tile limit and progressively coarser levels for large views.
+    const ppm = camera.scale / metres(latitude(camera.center[1]));
+    const ray = camera.height / (2 * camera.distance);
+    if (ppm > 1.5 && camera.sin > ray * camera.cos) {
+      // Allow 32 displayed metres for relief, capped at half a screen.
+      const lift = Math.min(32 * ppm, camera.height * .5);
+      const extra = lift * (camera.sin-ray*camera.cos) / (camera.cos+ray*camera.sin) / camera.scale;
+      for (const p of corners.slice(2)) {
+        p[0] -= camera.yawSin*extra;
+        p[1] -= camera.yawCos*extra;
+      }
+    }
+    const xs = corners.map(p=>p[0]), ys = corners.map(p=>p[1]);
+    const west=Math.min(...xs), south=Math.min(...ys), east=Math.max(...xs), north=Math.max(...ys);
     if (west >= 180 || east <= -180 || north <= -edge || south >= edge) return [];
     // Lock the grid to the world, not to the mouse. Coarser levels cover wide
     // windows and the enlarged far side of the perspective footprint.
     const desired = clamp(Math.min(camera.width, camera.height) * .78, 380, 920);
     let level = clamp(Math.round(Math.log2(360 * camera.scale / desired)), 0, 20);
-    const corners = [[0,0],[camera.width,0],[camera.width,camera.height],[0,camera.height]]
-      .map(p => camera.ground(...p));
     for (; level >= 0; level--) {
       const n = 2 ** level, side = 360 / n, tiles = [];
       const col = v => clamp(Math.floor((180 + v) / side), 0, n - 1);

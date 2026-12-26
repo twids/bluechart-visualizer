@@ -2,6 +2,7 @@
 // Loaded only when the user asks for 3D. Chart coordinates on the GPU are
 // relative to the camera centre so harbour details survive high zoom.
 import * as THREE from './vendor/three.module.min.js';
+import {PERIOD, createGroves, createHouses, lightSlopes, patternTexture, surfaceRatio, surfaceShader} from './archipelago.js';
 
 const UNIT = 100000;
 const vertexShader = `
@@ -9,20 +10,24 @@ const vertexShader = `
   varying vec2 maskUV;
   varying vec3 slope;
   varying float metres;
+  varying vec3 localPosition;
   void main() {
     maskUV = uv;
     slope = normal;
     metres = elevation;
+    localPosition = (modelMatrix * vec4(position,1.)).xyz;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.);
   }`;
 const fragmentShader = `
   uniform sampler2D shore, aerial;
   uniform vec4 aerialFrame;
   uniform float aerialOpacity;
-  uniform bool showLand, showWater, night, bottom, moving;
+  uniform bool showLand, showWater, night, bottom, moving, scenery;
   varying vec2 maskUV;
   varying vec3 slope;
   varying float metres;
+  const float patternScale = ${1/(UNIT*PERIOD)};
+  ${surfaceShader}
   void main() {
     vec2 sampleArea = texture2D(shore,maskUV).rg;
     // The vector mask, never the sign of a triangle's mean height,
@@ -34,7 +39,9 @@ const fragmentShader = `
     float diffuse = dot(n, normalize(vec3(-.57,.54,.79)));
     float light = clamp(.68+.46*diffuse,.53,1.20);
     vec3 rgb;
-    if (land || tidal) {
+    if (scenery) {
+      rgb = archipelago(land,tidal,light);
+    } else if (land || tidal) {
       float z = max(metres,0.);
       vec3 beach = night ? vec3(.38,.40,.30) : vec3(.91,.855,.68);
       vec3 forest = night ? vec3(.17,.30,.24) : vec3(.41,.61,.43);
@@ -92,6 +99,11 @@ export function createRelief({onLoss, onRestore}) {
   sun.position.set(-5,5,8);
   scene.add(sky,sun);
   const marks = ChartMarks.create(THREE,scene);
+  const houses = createHouses(THREE,scene);
+  const groves = createGroves(THREE,scene);
+  const coarse=matchMedia('(pointer: coarse)');
+  const patternOrigin=new THREE.Vector2();
+  let pattern=null;
   const meshes = new Map(), ray = new THREE.Raycaster();
   let lastCamera=null, settings=null, lastFeatures=null, mosaic=null, imagery=null;
   function drop(tile){
@@ -103,7 +115,7 @@ export function createRelief({onLoss, onRestore}) {
   }
   function clear(){
     for(const tile of meshes.values())drop(tile);
-    marks.clear();
+    marks.clear();houses.clear();groves.clear();
     imagery?.dispose();imagery=null;mosaic=null;
     lastFeatures=null; lastCamera=null;
   }
@@ -143,12 +155,20 @@ export function createRelief({onLoss, onRestore}) {
     geo.setAttribute('uv',new THREE.BufferAttribute(uv,2));
     geo.setAttribute('elevation',new THREE.BufferAttribute(elevation,1));
     const uniforms={shore:{value:texture},bottom:{value:false},moving:{value:false},night:{value:false},showWater:{value:true},showLand:{value:true}};
+    uniforms.scenery={value:false};
+    uniforms.closeUp={value:false};
+    uniforms.pattern={value:null};
+    uniforms.patternOrigin={value:patternOrigin};
+    // Keep every sample inside the twenty texels of shared coastal padding.
+    uniforms.shoreStep={value:Math.min(3.5/mask.canvas.width,.004*PERIOD/(east-west)*mask.span)};
     uniforms.aerial={value:null};
     uniforms.aerialOpacity={value:0};
     uniforms.aerialFrame={value:new THREE.Vector4()};
     const material=new THREE.ShaderMaterial({vertexShader,fragmentShader,uniforms,side:THREE.DoubleSide});
     const mesh=new THREE.Mesh(geo,material);
-    const tile={key,mesh,grid,mask,texture,rise,floor,west,south,east,north,uniforms};
+    const spacing=(east-west)*TerrainGrid.metres((b[1]+b[3])*.5)/(w-1);
+    const lightSpan=Math.min(12,Math.round(2.4/spacing));
+    const tile={key,mesh,grid,mask,texture,rise,floor,west,south,east,north,uniforms,lightSpan};
     meshes.set(key,tile);scene.add(mesh);
     return tile;
   }
@@ -157,6 +177,9 @@ export function createRelief({onLoss, onRestore}) {
     const {land,water,bottom,night,heightScale,depthScale}=options;
     uniforms.bottom.value=bottom;
     uniforms.moving.value=options.moving;
+    uniforms.scenery.value=options.scenery;
+    uniforms.closeUp.value=options.closeUp;
+    uniforms.pattern.value=options.scenery?pattern:null;
     uniforms.night.value=night;
     uniforms.showLand.value=land;uniforms.showWater.value=water;
     uniforms.aerial.value=imagery;
@@ -170,7 +193,8 @@ export function createRelief({onLoss, onRestore}) {
     // A replacement coarse mesh may have a different shoreline at the same
     // address. Only its fine neighbours need their seam recomputed.
     const edges=adjacent.map(t=>t&&t.grid.width*2-1===grid.width?t.mesh.id:0);
-    const id=[land,water,bottom,heightScale,depthScale,...edges].join(':');
+    const smooth=options.scenery&&land&&tile.lightSpan>1;
+    const id=[land,water,bottom,heightScale,depthScale,smooth,...edges].join(':');
     if(tile.shape===id)return;
     const geo=mesh.geometry, pos=geo.attributes.position, array=pos.array;
     const elevation=geo.attributes.elevation;
@@ -196,7 +220,9 @@ export function createRelief({onLoss, onRestore}) {
       }
     }
     pos.needsUpdate=true;elevation.needsUpdate=true;
-    geo.computeVertexNormals();geo.computeBoundingSphere();geo.computeBoundingBox();
+    geo.computeVertexNormals();
+    if(smooth)lightSlopes(array,geo.attributes.normal.array,grid,tile.lightSpan);
+    geo.computeBoundingSphere();geo.computeBoundingBox();
     tile.shape=id;
   }
   function at(p){
@@ -222,7 +248,14 @@ export function createRelief({onLoss, onRestore}) {
   }
   function render(ctx,camera,entries,polygons,points,options){
     const {scale,width,height,center,sin,cos,yawSin,yawCos}=camera;
+    const metres=TerrainGrid.metres(TerrainGrid.latitude(center[1])),pixelsPerMetre=scale/metres;
+    options.closeUp=pixelsPerMetre>.8;
     lastCamera=camera;settings=options;
+    if(options.scenery){
+      pattern??=patternTexture(THREE);
+      // Rebase in double precision before passing coordinates to the GPU.
+      patternOrigin.set(center[0]/PERIOD%1,center[1]/PERIOD%1);
+    }
     const image=options.aerial?.image||null;
     if(mosaic!==image){
       imagery?.dispose();mosaic=image;
@@ -239,8 +272,7 @@ export function createRelief({onLoss, onRestore}) {
     }
     // Keep the exact shoreline and mesh. Reduce only the number of shaded
     // pixels during a gesture, without reallocating terrain buffers.
-    const ratio=options.moving?Math.min(1,Math.sqrt(1000000/(width*height))):
-      Math.min(2,Math.max(1,window.devicePixelRatio||1),Math.sqrt(6000000/(width*height)));
+    const ratio=surfaceRatio(width,height,window.devicePixelRatio,options.moving,options.scenery&&coarse.matches);
     const sw=Math.max(1,Math.round(width*ratio)),sh=Math.max(1,Math.round(height*ratio));
     if(view.width!==sw||view.height!==sh)renderer.setSize(sw,sh,false);
     const range=camera.distance/scale*UNIT;
@@ -266,18 +298,30 @@ export function createRelief({onLoss, onRestore}) {
       const adjacent=[[i-1,j],[i+1,j],[i,j+1],[i,j-1]].map(v=>tiles.get(v.join(',')));
       shape(meshes.get(key),options,adjacent);
     }
+    houses.clear();
+    if(options.scenery&&options.land&&options.closeUp){
+      // Bound the apparent size of decorative trees just like chart symbols.
+      const size=Math.min(UNIT/metres,2.4*UNIT/scale);
+      groves.draw([...tiles.values()],points,UNIT,coarse.matches,size,options.night);
+    }else groves.clear();
+    const buildings=options.scenery&&options.land&&pixelsPerMetre>.2;
     const symbols=[], projected=new Map();
     if(options.symbols)for(const f of points){
-      if(!ChartMarks.supports(f))continue;
+      const house=buildings&&f.kind==='point'&&f.type===0x10304;
+      if(!house&&!ChartMarks.supports(f))continue;
       const p=f.projected[0],up=offset(p,'surface');
       const [x,y]=camera.screen([p[0],p[1],up]);
       if(!Number.isFinite(x)||x<0||x>width||y<0||y>height)continue;
-      const size=25*UNIT/scale;
-      symbols.push({f,x:(p[0]-center[0])*UNIT,y:(p[1]-center[1])*UNIT,z:up*UNIT,size});
+      const size=(house?Math.min(24,Math.max(9,pixelsPerMetre*11)):25)*UNIT/scale;
+      const east=(p[0]-center[0])*UNIT,north=(p[1]-center[1])*UNIT;
+      if(house){
+        if(!sampleAt(f.coords[0])?.land||!houses.add(f.coords[0],east,north,up*UNIT,size))continue;
+      }else symbols.push({f,x:east,y:north,z:up*UNIT,size});
       projected.set(f,camera.screen([p[0],p[1],up+.46*size/UNIT]));
     }
     const drawn=marks.update(symbols);
-    for(const f of projected.keys())if(!drawn.has(f))projected.delete(f);
+    for(const {f} of symbols)if(!drawn.has(f))projected.delete(f);
+    houses.finish(options.night);
     renderer.render(scene,eye);
     ctx.drawImage(view,0,0,width,height);
     return projected;
@@ -303,6 +347,6 @@ export function createRelief({onLoss, onRestore}) {
     if(value===null)return null;
     return {coord,value,land,spacing:tile.grid.source_spacing_m};
   }
-  function dispose(){clear();marks.dispose();renderer.dispose()}
+  function dispose(){clear();marks.dispose();houses.dispose();groves.dispose();pattern?.dispose();renderer.dispose()}
   return {render,offset,pick,sampleAt,clear,dispose};
 }

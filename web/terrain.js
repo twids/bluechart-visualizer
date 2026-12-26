@@ -4,6 +4,9 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   const $ = id=>document.getElementById(id);
   const target=$('chart'), toggle=$('show-relief'), status=$('terrain-status');
   const scale=$('height-scale'), depth=$('depth-scale'), coverage=$('show-coverage');
+  const scenery=$('show-archipelago'), preference='bluechart.archipelago';
+  // A device preference, independent of the shared camera and route preview.
+  try{scenery.checked=localStorage.getItem(preference)!=='off'}catch{}
   const cache=new Map();
   let active=[], previous=[], renderer=null, chart=null, sequence=0, controller=null;
   let mode='surface', lost=false, visible=false, points=[], polygons=[], loading=null;
@@ -203,10 +206,16 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   function draw(ctx,camera,layers,aerial=null,moving=false){
     marks.clear();visible=false;target.dataset.renderer='flat';
     if(!isOn())return;
+    const photo=!!aerial?.opacity;
+    if(scenery.disabled!==photo){
+      scenery.disabled=photo;
+      ChartI18n.set('archipelago-note',photo?'Paused while aerial images are visible':'Reflections, greenery and stylised houses');
+    }
     if(renderer && !lost && ready){
       try{
         marks=renderer.render(ctx,camera,active,polygons,points,{
           ...layers, aerial, moving, bottom:mode==='seabed', heightScale:+scale.value,
+          scenery:scenery.checked&&mode==='surface'&&!photo,
           depthScale:+depth.value, night:document.documentElement.dataset.theme==='dark'
         });
         visible=true;target.dataset.renderer='webgl';
@@ -227,6 +236,7 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
     $('height-value').textContent=scale.value+'×';
     $('depth-value').textContent=depth.value+'×';
     $('depth-control').hidden=mode!=='seabed';
+    $('archipelago-option').hidden=mode!=='surface';
     $('contour-key').hidden=mode!=='seabed'||!toggle.checked;
     for (const id of ['mode-surface','mode-seabed'])$(id).disabled=!toggle.checked;
     $('relief-options').hidden=!toggle.checked;
@@ -239,6 +249,10 @@ const ChartTerrain = {create({enabled, getCamera, redraw, saveView}) {
   $('mode-seabed').onclick=()=>change('seabed');
   scale.oninput=depth.oninput=()=>change();
   coverage.onchange=()=>redraw();
+  scenery.onchange=()=>{
+    try{localStorage.setItem(preference,scenery.checked?'on':'off')}catch{}
+    redraw();
+  };
   toggle.onchange=()=>{configure({view:mode});saveView();if(chart)load(chart);redraw()};
   configure();
   async function transect(id,positions,signal) {

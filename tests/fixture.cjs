@@ -10,11 +10,11 @@ const defaultFeatures=[
  {kind:'polygon',type:0x10302,coords:[[18.025,59],[18.1,59],[18.1,59.1],[18.025,59.1]],tile:'MTEST'},
  {kind:'point',type:0x10301,coords:[[18.05,59.05]],depth_m:4.7,tile:'MTEST'}
 ];
-async function run(test,{query='',viewport={width:1380,height:910},api=()=>null,features=defaultFeatures,hasTouch=false}={}){
+async function run(test,{query='',viewport={width:1380,height:910},api=()=>null,features=defaultFeatures,hasTouch=false,deviceScaleFactor=1}={}){
  const browser=await chromium.launch({channel:process.env.BLUECHART_BROWSER||'msedge',args:['--enable-unsafe-swiftshader']});
  const errors=[];
  try{
-  const page=await browser.newPage({viewport,hasTouch,serviceWorkers:'block'});
+  const page=await browser.newPage({viewport,hasTouch,deviceScaleFactor,serviceWorkers:'block'});
   page.setDefaultTimeout(9000);
   page.on('pageerror',e=>errors.push(e.message));
   const requests=[];

@@ -37,6 +37,7 @@ const FILES: &[(&str, &[u8])] = assets!(
     "terrain-grid.js",
     "ahead.js",
     "relief.js",
+    "archipelago.js",
     "marks.js",
     "vendor/three.module.min.js",
     "vendor/three.core.min.js",

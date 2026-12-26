@@ -35,6 +35,8 @@ assert.match(t('Speed limit areas warning'), /Varning om fartbegränsningar/);
 assert.match(t('Your location · accuracy approximately 25 m'), /noggrannhet cirka 25 m/);
 assert.equal(t('Follow boat'), 'Följ båten');
 assert.equal(t('Course up'), 'Kurs upp');
+assert.equal(t('Archipelago scenery'), 'Skärgårdsmiljö');
+assert.equal(t('Paused while aerial images are visible'), 'Pausad när flygbilder visas');
 assert.equal(t('Speed over ground'), 'Fart över grund');
 assert.equal(t('Course over ground'), 'Kurs över grund');
 assert.match(t('Position out of date. Waiting for a new fix.'), /för gammal/);

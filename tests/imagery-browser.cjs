@@ -66,6 +66,8 @@ run(async({page,requests,ready})=>{
  await el('view-3d').click();await ready();
  await terrainReady();await loaded();
  await check();
+ assert(await el('show-archipelago').isDisabled(),'aerial imagery takes priority over scenery');
+ assert.match(await el('archipelago-note').textContent(),/Paused while aerial/);
  assert.equal(requests.filter(u=>u.pathname==='/api/raster').length,1,'same JPEG cached across perspectives');
  const beforeZoom=requests.filter(u=>u.pathname==='/api/rasters').length;
  await page.evaluate(()=>zoom(2));await ready();await terrainReady();await loaded();

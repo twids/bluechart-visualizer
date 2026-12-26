@@ -212,6 +212,7 @@ async function searchPlaces(request,text,chart,typing=false){
    recentSearches.set(key,{data,until:performance.now()+120000});
    if(recentSearches.size>32)recentSearches.delete(recentSearches.keys().next().value);
   }
+  if(data.warnings?.some(w=>w.includes('Search index unavailable')))updateBuildStatus(2000);
   showMatches(request,text,data);
  }catch(e){if(request!==searchSequence||e.name==='AbortError')return;dismissResults();searchMessage=`Could not search: ${e.message}`;uiText($('search-status'),searchMessage);if(searchMode==='full'){uiText($('results-summary'),searchMessage);$('full-search-results').replaceChildren()}}
  finally{clearTimeout(hint);if(request===searchSequence)searchInput.setAttribute('aria-busy','false')}
@@ -412,7 +413,9 @@ function drawVectors(features,polygons,speedAreas,experimentalSpeedAreas,hits,pr
   else{if(!layers.symbols&&!(depth&&layers.depth))continue;
    if(raised&&layers.symbols){
      hits.add(f,[raised]);
-     ctx.beginPath();ctx.arc(x,y,3.8,0,Math.PI*2);ctx.strokeStyle=darkMap()?'#b8d5df':'#274853';ctx.lineWidth=1.2;ctx.stroke();
+     if(f.type!==0x10304){
+       ctx.beginPath();ctx.arc(x,y,3.8,0,Math.PI*2);ctx.strokeStyle=darkMap()?'#b8d5df':'#274853';ctx.lineWidth=1.2;ctx.stroke();
+     }
     }else if(layers.symbols)symbol(f,x,y);
    if(depth&&layers.depth)textFree(String(f.depth_m),x+9,y+12,'#295d7a',10,36);
   }
@@ -499,16 +502,21 @@ function setLoading(active,reading=active){
  if(canvas.getAttribute('aria-busy')!==String(active))canvas.setAttribute('aria-busy',String(active));
 }
 function pending(reading=false){clearTimeout(boatTimer);ahead.cancel();imagery.cancel();compare.cancel();terrainLayer.cancel();++sequence;if(controller)controller.abort();hits.clear();$('tooltip').hidden=true;$('speed-here').hidden=true;setLoading(true,reading)}
-let overviewPoll=null;
+let overviewPoll=null,waitingOverview=null;
+function stopOverviewWait(){
+ clearTimeout(overviewPoll);overviewPoll=null;waitingOverview=null;
+}
 function waitForOverview(chartId){
- if(overviewPoll)return;
+ if(waitingOverview!==chartId)stopOverviewWait();
+ waitingOverview=chartId;
+ if(overviewPoll||document.hidden)return;
  const generation=metadataSequence;
  overviewPoll=setTimeout(async()=>{
   overviewPoll=null;
   try{const response=await fetch('/api/metadata?chart='+encodeURIComponent(chartId));const data=await response.json();
-   if(generation!==metadataSequence)return;
-   if(response.ok&&data.overview_available){if(meta)schedule(0)}else if(meta)waitForOverview(chartId);
-  }catch{if(meta&&generation===metadataSequence)waitForOverview(chartId)}
+   if(generation!==metadataSequence||waitingOverview!==chartId||document.hidden)return;
+   if(response.ok&&data.overview_available){stopOverviewWait();if(meta)schedule(0)}else if(meta)waitForOverview(chartId);
+  }catch{if(meta&&generation===metadataSequence&&waitingOverview===chartId)waitForOverview(chartId)}
  },5000);
 }
 // Recover one additional detail level for speed overlays when the full viewport
@@ -527,7 +535,9 @@ async function speedDetail(chart,bounds,bits,request,signal){
 }
 async function load(){
  clearTimeout(boatTimer);
- if(!meta)return;const request=++sequence;if(controller)controller.abort();controller=new AbortController();const bounds=viewport(),bits=detailBits();setLoading(true);
+ if(!meta)return;
+ updateBuildStatus();
+ const request=++sequence;if(controller)controller.abort();controller=new AbortController();const bounds=viewport(),bits=detailBits();setLoading(true);
  chartRead=camera();chartReadTime=performance.now();
  try{const response=await fetch(`/api/features?chart=${encodeURIComponent(selectedChart)}&overlays=${encodeURIComponent([...selectedOverlays].join(','))}&bbox=${bounds.join(',')}&bits=${bits}&fishing=${layers.fishing?1:0}&compact=1&client=${clientId}&generation=${request}`,{signal:controller.signal});const data=await response.json();if(request!==sequence)return;if(!response.ok)throw Error(data.error);
   visibleChart=data.chart_id||'';routeWarning();
@@ -555,7 +565,9 @@ async function load(){
   if(!compare.active&&!flight.active&&!selectedOverlays.size&&!imagery.enabled){
    ahead.queue(camera(),data,request,layers.fishing,rendered,catalog.find(c=>c.id===visibleChart)?.coverage_bbox);
   }else ahead.clear();
-  if(data.warnings.some(w=>w.includes('Overview cache missing')))waitForOverview(data.chart_id);
+  if(data.warnings.some(w=>w.includes('Overview cache missing'))){
+   updateBuildStatus(2000);waitForOverview(data.chart_id);
+  }else if(waitingOverview)stopOverviewWait();
   const s=data.stats;if(s.effective_bits!==undefined)uiText($('detail'),`Detail level ${s.effective_bits} / 24`);uiText($('status'),data.warnings.length?'Showing with limitations':'Chart loaded');
   uiText($('stats'),s.features===undefined?'Outside chart coverage.':`${number(s.features)} features · ${s.overview_cache?'local overview cache':`${number(s.subdivisions)} tiles`}\n${number(Math.round(s.bytes_read/1024))} kB read · ${s.seconds.toFixed(2)} s`);
   $('stats').style.whiteSpace='pre-line';uiText($('error-count'),data.warnings.length?`${data.warnings.length} decoding warnings`:'No decoding errors in this view');uiText('error-list',data.warnings.join('\n'));
@@ -944,7 +956,7 @@ async function selectChart(id,initial=false){
  suspendRoute();compare.stop();imagery.clear();ahead.clear();
  photoLayer.clear();
  terrainLayer.clear();
- clearTimeout(overviewPoll);overviewPoll=null;
+ stopOverviewWait();
  clearSearch();searchInput.disabled=true;
  const generation=++metadataSequence;pending(true);clearTimeout(timer);selectedChart=id;selectedOverlays.clear();features=[];speedAreas=[];experimentalSpeedAreas=[];hits.clear();rendered=null;$('tooltip').hidden=true;$('empty').hidden=true;$('active-chart').textContent='';
  const previous=initial||!viewReady?null:viewport();meta=null;draw();uiText($('source'),'Loading selected chart…');$('chart-overlays').replaceChildren();
@@ -960,10 +972,28 @@ async function selectChart(id,initial=false){
 $('chart-select').onchange=e=>selectChart(e.target.value);
 (async()=>{try{const response=await fetch('/api/charts');if(!response.ok)throw Error('Could not read chart catalog');const data=await response.json();catalog=data.charts;const select=$('chart-select');select.replaceChildren();const auto=document.createElement('option');auto.value='auto';uiText(auto,'All / Auto');select.append(auto);for(const chart of catalog){const option=document.createElement('option');option.value=chart.id;const suffix=(chart.role==='overlay'?' · supplementary layer':'')+(chart.status==='unreadable'?' · unavailable':'');if(suffix)uiText(option,'{title}'+suffix,{title:chart.title});else option.textContent=chart.title;option.disabled=chart.status==='unreadable'||chart.role==='overlay';select.append(option)}const requested=new URLSearchParams(location.search).get('chart');select.value=[...select.options].some(o=>o.value===requested&&!o.disabled)?requested:'auto';await selectChart(select.value,true)}catch(e){setLoading(false);uiText($('status'),'Startup error');uiText('source',e.message)}})();
 
-async function updateBuildStatus(){
+// Indexing runs at server startup. Once it finishes, recheck on an active
+// chart read or return to the tab instead of waking an idle phone every 2 s.
+let buildPoll,checkingBuild=false,lastBuildCheck=-Infinity;
+async function updateBuildStatus(maxAge=60000){
+ if(document.hidden||checkingBuild||performance.now()-lastBuildCheck<maxAge)return;
+ clearTimeout(buildPoll);checkingBuild=true;
+ let retry=15000;
  try{const response=await fetch('/api/build-status',{cache:'no-store'});if(!response.ok)return;const state=await response.json();
   const active=[];if(state.search)active.push('search index');if(state.overview)active.push('overview');
   uiText($('build-status-text'),active.length?'Building '+active.join(' and ')+'…':'');$('build-status').hidden=!active.length;
- }catch{}
+  retry=active.length?2000:0;
+ }catch{}finally{
+  checkingBuild=false;lastBuildCheck=performance.now();
+  if(retry&&!document.hidden)buildPoll=setTimeout(()=>updateBuildStatus(0),retry);
+ }
 }
-updateBuildStatus();setInterval(updateBuildStatus,2000);
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){
+  clearTimeout(buildPoll);clearTimeout(overviewPoll);overviewPoll=null;
+ }else{
+  updateBuildStatus(0);
+  if(waitingOverview)waitForOverview(waitingOverview);
+ }
+});
+updateBuildStatus(0);

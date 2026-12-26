@@ -159,9 +159,21 @@ route differs from the one selected automatically for the visible area.
 ### 3D and inspection
 
 Choose **3D**, then **Surface** or **Seabed**. Right-drag to rotate and tilt.
+On a phone, turn with two fingers and use the slider to change the tilt.
 The settings button opens the tilt control (0–60°), land height, seabed scale
 and coverage diagnostics. The compass and shared URL reflect camera rotation.
 See [VISION.md](VISION.md) for the camera, data formats and inspection tool.
+
+**Archipelago scenery** is on by default in **3D → Surface**. Open the sliders
+button and clear the checkbox for the plain surface. The browser remembers
+the choice on this device. Showing aerial imagery pauses the effect
+automatically. Hide the imagery to restore the selected surface.
+
+The water reflects a stylised sky and nearby shores as the camera moves.
+There is no idle animation or live weather feed. Trees are decorative.
+Small houses represent existing building points on land. Their shape,
+direction and colour are illustrative. Use the chart soundings and inspection
+tools for recorded values. Water colour alone cannot tell you the depth.
 
 Hover over or tap points, lines and areas to inspect their readable type, chart
 label, available depth and coordinates. Unknown types retain their raw code and
@@ -386,7 +398,8 @@ seabed relief to 3×. Both controls range from 1× to 10×. Surface mode keeps
 water level. Seabed mode replaces flat depth contours with model isolines at
 5 m intervals down to 30 m, then 10 m intervals. The coverage option marks
 missing cells in amber. Missing elevation data or an unavailable GPU leaves
-the chart plane visible. No individual building models are inferred.
+the chart plane visible. The viewer has no building footprints or measured
+building heights.
 
 **Aerial imagery** is opt-in. Supported embedded raster references are aligned
 to checked chart bounds and cropped where needed. Imagery appears under the

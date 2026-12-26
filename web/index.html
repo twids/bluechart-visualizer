@@ -258,6 +258,10 @@
       <div id="relief-controls" hidden>
         <label><input id="show-relief" type="checkbox" checked>Terrain &amp; seabed</label>
         <div id="relief-options">
+          <label id="archipelago-option">
+            <input id="show-archipelago" type="checkbox" checked aria-labelledby="archipelago-label" aria-describedby="archipelago-note">
+            <span><span id="archipelago-label">Archipelago scenery</span><small id="archipelago-note">Reflections, greenery and stylised houses</small></span>
+          </label>
           <label for="height-scale">Land height <output id="height-value" for="height-scale">2×</output></label>
           <input id="height-scale" type="range" min="1" max="10" value="2" step="1">
           <div id="depth-control" hidden>
@@ -268,7 +272,7 @@
         </div>
         <p id="contour-key" hidden>Model contours every 5 m, then 10 m below 30 m. Soundings are separate chart values.</p>
       </div>
-      <p id="view-note" hidden>Right-drag to rotate and tilt</p>
+      <p id="view-note" hidden><span>Right-drag to rotate and tilt</span><span>Rotate with two fingers. Use the slider to tilt.</span></p>
       </div>
     </div>
     <div id="tooltip" role="tooltip" hidden></div>

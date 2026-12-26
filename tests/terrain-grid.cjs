@@ -30,6 +30,18 @@ for(const [width,height] of [[320,740],[1640,900],[2500,480],[1200,1200]]) {
   }
  }
 }
+// A raised point can project onto the screen from beyond the front edge
+// of the chart plane. The tile budget must still hold after rotation.
+for(const yaw of [0,.5,1.56,2.4,-1.2]){
+ const camera=new Camera({width:390,height:705,scale:950000,pitch:55,yaw,center});
+ const grid=plan(camera);
+ const [x,y]=camera.ground(195,705),shift=160/camera.scale;
+ const p=[x-shift*camera.yawSin,y-shift*camera.yawCos,240/camera.scale];
+ const [px,py]=camera.screen(p);
+ assert(px>=0&&px<=390&&py>=0&&py<=705);
+ assert(grid.length<=LIMIT);
+ assert(grid.some(({bounds:[w,s,e,n]})=>w<=p[0]&&e>=p[0]&&s<=latitude(p[1])&&n>=latitude(p[1])));
+}
 const data={bounds:[0,0,1,1],width:2,height:2,elevations_m:[1,3,-1,-3]};
 const {sameMask}=require('../web/terrain-grid.js');
 const area=(x,type=0x10101)=>({kind:'polygon',type,projected:[[x,.3],[x+.01,.4],[x,.5]]});

@@ -28,6 +28,29 @@ reports the underlying model value before vertical exaggeration. Chart soundings
 are independent observations. Navigation marks are simplified and use neutral
 colours. No unverified MAR field is interpreted as a depth or a building.
 
+### Archipelago scenery
+
+The optional surface style uses one 128 × 128 RGBA texture generated locally
+on first use. Its channels store two wave slopes, canopy lighting and cloud
+cover. The terrain shader samples it in geographic coordinates and approximates
+reflections with the viewing direction and the existing padded coastline mask.
+The sun, foliage and sky are illustrative. The surface stays level. At very high
+zoom the lighting uses a wider slope estimate to reduce banding from heights
+rounded to 0.1 m. The mesh positions and elevation samples remain unchanged.
+
+A single instanced mesh draws up to 160 house symbols at charted building
+points (point type `0x10304`) on land. Each uses the existing feature hit
+test. Another instanced mesh shows decorative tree groups at close range.
+The terrain sampler, measurement tools and route checks ignore both meshes.
+The plain surface, aerial imagery and seabed use the original materials.
+
+On devices with a coarse primary pointer, scenery limits the WebGL layer to
+1.5 pixels per CSS pixel and about 1.2 megapixels. During gestures the limits
+drop to 1 and 0.4 megapixels, and the renderer skips the more expensive
+reflections. Labels, soundings, routes and live GPS use the separate chart
+canvas. Scenery adds no animation timer and requires no external assets.
+Once server indexing finishes, the page stops periodic build-status checks.
+
 ## Read-only inspection
 
 `tools/inspect_vision.py` uses only the Python standard library:
